@@ -1,4 +1,4 @@
-// All On — five local SOCKS5 ports, each bound to its own proxy node.
+// Gatling Guns — six local SOCKS5 ports, each bound to its own proxy node.
 // One sing-box core process serves all slots. See README.md.
 package main
 
@@ -30,7 +30,8 @@ var uiHTML []byte
 //go:embed favicon.png
 var faviconPNG []byte
 
-const numSlots = 5
+const numSlots = 6
+const defaultBasePort = 9090
 
 type Slot struct {
 	Input     string   `json:"input"`
@@ -60,7 +61,7 @@ var (
 	uiPort   = 19001
 )
 
-// ---- unified log: allon.log next to exe, capped ~1MB ----
+// ---- unified log: gatling.log next to exe, capped ~1MB ----
 var logMu sync.Mutex
 var logBuf []string
 
@@ -83,7 +84,7 @@ func appendLog(line string) {
 	if len(logBuf) > 500 {
 		logBuf = logBuf[len(logBuf)-500:]
 	}
-	f, err := os.OpenFile(filepath.Join(dir, "allon.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	f, err := os.OpenFile(filepath.Join(dir, "gatling.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		return
 	}
@@ -104,7 +105,16 @@ func logTail(n int) []string {
 	return append([]string{}, logBuf...)
 }
 
-func statePath() string      { return filepath.Join(dir, "allon.json") }
+func statePath() string       { return filepath.Join(dir, "gatling.json") }
+func legacyStatePath() string { return filepath.Join(dir, "allon.json") } // pre-v1.3 name, read-only fallback
+func getenvAny(names ...string) string {
+	for _, n := range names {
+		if v := os.Getenv(n); v != "" {
+			return v
+		}
+	}
+	return ""
+}
 func configPath() string     { return filepath.Join(dir, "singbox.json") }
 func xrayConfigPath() string { return filepath.Join(dir, "xray.json") }
 func xrayPath() string {
@@ -112,7 +122,7 @@ func xrayPath() string {
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
-	if p := os.Getenv("ALLON_XRAY"); p != "" {
+	if p := getenvAny("GATLING_XRAY", "ALLON_XRAY"); p != "" {
 		return p
 	}
 	return filepath.Join(dir, name)
@@ -123,7 +133,7 @@ func corePath() string {
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
-	if p := os.Getenv("ALLON_CORE"); p != "" {
+	if p := getenvAny("GATLING_CORE", "ALLON_CORE"); p != "" {
 		return p
 	}
 	return filepath.Join(dir, name)
@@ -131,16 +141,35 @@ func corePath() string {
 
 func loadState() {
 	for i := range state.Slots {
-		state.Slots[i].Port = 9001 + i
+		state.Slots[i].Port = defaultBasePort + i // fresh install: 9090-9095
 	}
 	b, err := os.ReadFile(statePath())
+	if err != nil {
+		b, err = os.ReadFile(legacyStatePath()) // migrate pre-v1.3 allon.json
+		if err == nil {
+			appendLog("migrating state from allon.json (kept untouched; new saves go to gatling.json)")
+		}
+	}
 	if err == nil {
-		var s State
+		var s State // a 5-slot file fills slots 1-5; slot 6 stays zero
 		if json.Unmarshal(b, &s) == nil {
 			state = s
+			used := map[int]bool{}
+			for _, sl := range state.Slots {
+				if sl.Port != 0 {
+					used[sl.Port] = true
+				}
+			}
 			for i := range state.Slots {
 				if state.Slots[i].Port == 0 {
-					state.Slots[i].Port = 9001 + i
+					// first free port >= 9090 (avoids clashing with
+					// migrated custom ports, e.g. an existing 9095)
+					p := defaultBasePort
+					for used[p] {
+						p++
+					}
+					state.Slots[i].Port = p
+					used[p] = true
 				}
 			}
 		}
@@ -152,7 +181,7 @@ func saveState() {
 	os.WriteFile(statePath(), b, 0600)
 }
 
-// buildConfig renders sing-box (front, owns 9001-9005) + xray configs.
+// buildConfig renders sing-box (front, owns the slot ports) + xray configs.
 // XHTTP slots: sing-box outbound is SOCKS to a local xray inbound
 // (127.0.0.1:19011+slot); xray only runs when such a slot is enabled.
 func buildConfig() (map[string]interface{}, map[string]interface{}, int, int) {
@@ -177,7 +206,7 @@ func buildConfig() (map[string]interface{}, map[string]interface{}, int, int) {
 		out := map[string]interface{}{}
 		if node.Core == "xray" {
 			if !xrayAvailable() {
-				state.Slots[i].Error = "xray.exe missing next to AllOn.exe — XHTTP slot cannot start"
+				state.Slots[i].Error = "xray.exe missing next to GatlingGuns.exe — XHTTP slot cannot start"
 				continue
 			}
 			xPort := 19011 + i
@@ -318,9 +347,9 @@ func supervise(name, bin string, args []string, logName string, stop chan struct
 	}
 }
 
-// echoOverride: ALLON_ECHO=host:port/path (testing / self-hosted echo).
+// echoOverride: GATLING_ECHO= (legacy ALLON_ECHO also accepted) host:port/path (testing / self-hosted echo).
 func echoOverride() (string, int, string, bool) {
-	v := os.Getenv("ALLON_ECHO")
+	v := getenvAny("GATLING_ECHO", "ALLON_ECHO")
 	if v == "" {
 		return "", 0, "", false
 	}
@@ -456,7 +485,7 @@ func socksHTTP(socksPort int, e echoEndpoint, timeout time.Duration) (string, er
 		}
 		rw = tc
 	}
-	fmt.Fprintf(rw, "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: AllOn-check\r\n\r\n", path, host)
+	fmt.Fprintf(rw, "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: GatlingGuns-check\r\n\r\n", path, host)
 	br := bufio.NewReader(rw)
 	status, err := br.ReadString('\n')
 	if err != nil {
@@ -646,7 +675,7 @@ func handleCheck(w http.ResponseWriter, r *http.Request) {
 func handleLog(w http.ResponseWriter, r *http.Request) {
 	lines := logTail(200)
 	if len(lines) == 0 {
-		if b, err := os.ReadFile(filepath.Join(dir, "allon.log")); err == nil {
+		if b, err := os.ReadFile(filepath.Join(dir, "gatling.log")); err == nil {
 			all := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
 			if len(all) > 200 {
 				all = all[len(all)-200:]
@@ -697,12 +726,12 @@ func main() {
 	} else {
 		dir, _ = os.Getwd()
 	}
-	if d := os.Getenv("ALLON_DIR"); d != "" {
+	if d := getenvAny("GATLING_DIR", "ALLON_DIR"); d != "" {
 		dir = d
 	}
 	log.SetFlags(0)
 	log.SetOutput(logWriter{prefix: "[app] "})
-	appendLog("All On v1.2.1 starting, dir=" + dir)
+	appendLog("Gatling Guns v1.3.0 starting, dir=" + dir)
 	loadState()
 	mu.Lock()
 	applyLocked() // last auto pick serves immediately; test in background
@@ -731,7 +760,7 @@ func main() {
 	mux.HandleFunc("/api/log", handleLog)
 	addr := fmt.Sprintf("127.0.0.1:%d", uiPort)
 	url := "http://" + addr + "/"
-	log.Printf("All On UI at %s (dir %s)", url, dir)
+	log.Printf("Gatling Guns UI at %s (dir %s)", url, dir)
 	if !*noOpen {
 		go func() {
 			time.Sleep(400 * time.Millisecond)
