@@ -35,7 +35,7 @@ button.primary{background:#1f7a46;border-color:#1f7a46;color:#fff}
 .status .err{color:#e06c5b}
 footer{padding:0 22px 20px;color:#5d6572;font-size:12px}
 </style></head><body>
-<header><img src="/favicon.png" width="40" height="40" style="border-radius:9px" alt=""><h1>All On</h1><span>5 SOCKS5 ports · sing-box + xray (XHTTP) dual core · paste a node link, subscription, or local file path</span><button style="margin-left:auto" onclick="toggleLog()">Log</button><button onclick="quit()">Quit All On</button></header>
+<header><img src="/favicon.png" width="40" height="40" style="border-radius:9px" alt=""><h1>All On</h1><span>5 SOCKS5 ports · sing-box + xray (XHTTP) dual core · paste node link(s) one per line, subscription, or local file path · Auto = fastest-node picking</span><button style="margin-left:auto" onclick="toggleLog()">Log</button><button onclick="quit()">Quit All On</button></header>
 <main id="cards"></main>
 <section id="logpanel" style="display:none;margin:0 22px 18px;background:#0b0d10;border:1px solid #262b34;border-radius:12px;padding:12px 14px">
 <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px"><b>Log</b><span style="color:#8b93a1;font-size:12px">allon.log next to the exe · last 200 lines</span>
@@ -56,26 +56,36 @@ function render(){
     </div>
     <textarea id="in-${s.index}" placeholder="vless://… / vmess://… / trojan://… / ss://… / hysteria2://…&#10;or a v2ray / mihomo subscription URL&#10;or a local file path, e.g. C:\TDdownload\config.yaml" spellcheck="false">${esc(s.input)}</textarea>
     <div class="row">
-      <select id="node-${s.index}" onchange="save(${s.index})" ${s.nodeNames.length?'':'disabled'}>
-        ${s.nodeNames.length?s.nodeNames.map((n,i)=>`<option value="${i}" ${i===s.nodeIndex?'selected':''}>${esc(n)}</option>`).join(''):'<option>no node yet</option>'}
+      <select id="node-${s.index}" onchange="saveManual(${s.index})" ${s.nodeNames.length?'':'disabled'}>
+        ${s.nodeNames.length?s.nodeNames.map((n,i)=>`<option value="${i}" ${i===s.nodeIndex?'selected':''}>${s.auto&&i===s.nodeIndex?'★ ':''}${esc(n)}${s.statuses&&s.statuses[i]?' · '+esc(s.statuses[i]):''}</option>`).join(''):'<option>no node yet</option>'}
       </select>
       <input type="number" id="port-${s.index}" value="${s.port}" min="1024" max="65535" title="local port">
     </div>
     <div class="row">
       <button class="primary" onclick="save(${s.index})">Apply</button>
       <button onclick="check(${s.index})">Check exit IP</button>
+      <label style="display:flex;gap:5px;align-items:center;cursor:pointer" title="Test all nodes, keep fastest alive, re-test every 5 min"><input type="checkbox" id="auto-${s.index}" ${s.auto?'checked':''} onchange="save(${s.index})">Auto</label>
+      <button onclick="testNow(${s.index})" ${s.nodeNames.length>1?'':'disabled'}>Test now</button>
     </div>
-    <div class="status" id="st-${s.index}">${s.error?`<span class="err">${esc(s.error)}</span>`:(s.enabled&&s.nodeNames.length?`on · ${esc(s.nodeNames[s.nodeIndex]||'')}`:'off')}</div>
+    <div class="status" id="st-${s.index}">${s.error?`<span class="err">${esc(s.error)}</span>`:(s.enabled&&s.nodeNames.length?`on · ${s.auto?'auto ★ ':''}${esc(s.nodeNames[s.nodeIndex]||'')}${s.statuses&&s.statuses[s.nodeIndex]?' · '+esc(s.statuses[s.nodeIndex]):''}${s.lastTest?' · tested '+esc(s.lastTest):''}${s.testing?' · testing…':''}`:'off')}</div>
   </section>`).join('');
 }
 async function save(i){
   const st=document.getElementById('st-'+i);st.textContent='applying…';
   const body={index:i,input:document.getElementById('in-'+i).value.trim(),
     port:+document.getElementById('port-'+i).value,
-    enabled:document.getElementById('en-'+i).checked,
+    enabled:document.getElementById('en-'+i).checked,auto:document.getElementById('auto-'+i).checked,
     nodeIndex:+document.getElementById('node-'+i).value||0};
   try{
     const r=await fetch('/api/slot',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    slots=(await r.json()).slots;render();
+  }catch(e){st.innerHTML='<span class="err">'+esc(String(e))+'</span>';}
+}
+function saveManual(i){document.getElementById('auto-'+i).checked=false;save(i);}
+async function testNow(i){
+  const st=document.getElementById('st-'+i);st.textContent='testing all nodes…';
+  try{
+    const r=await fetch('/api/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({index:i})});
     slots=(await r.json()).slots;render();
   }catch(e){st.innerHTML='<span class="err">'+esc(String(e))+'</span>';}
 }
@@ -96,4 +106,10 @@ async function loadLog(){try{const r=await fetch('/api/log');const d=await r.jso
 function toggleLog(){const p=document.getElementById('logpanel');p.style.display=p.style.display==='none'?'block':'none';if(p.style.display==='block')loadLog();}
 async function copyLog(){try{await navigator.clipboard.writeText(document.getElementById('logtext').textContent);}catch(e){}}
 load();
+setInterval(async()=>{ // reflect background auto tests/switches, never clobber editing
+  const a=document.activeElement;
+  if(a&&(a.tagName==='TEXTAREA'||a.tagName==='SELECT'||a.tagName==='INPUT'))return;
+  try{const r=await fetch('/api/state');const ns=(await r.json()).slots;
+    if(JSON.stringify(ns)!==JSON.stringify(slots)){slots=ns;render();}}catch(e){}
+},5000);
 </script></body></html>
