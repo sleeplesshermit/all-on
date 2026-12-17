@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"crypto/tls"
 	_ "embed"
 	"encoding/binary"
 	"encoding/json"
@@ -338,27 +339,59 @@ func echoOverride() (string, int, string, bool) {
 	return h, n, path, true
 }
 
-// checkSlot tries several echo endpoints through the slot SOCKS5 port.
-// IP-literal endpoint first: bypasses DNS entirely, so a DNS/DoH problem
-// cannot mask a working node (v1.1.0 bare "EOF" failure mode).
-func checkSlot(port int) (string, int64, error) {
-	type ep struct {
-		host, path string
-		port       int
-		trace      bool
-	}
-	eps := []ep{
-		{"1.1.1.1", "/cdn-cgi/trace", 80, true},
-		{"api.ipify.org", "/", 80, false},
-		{"ifconfig.me", "/ip", 80, false},
+// echoEndpoint is one exit-IP echo service reached through a SOCKS port.
+type echoEndpoint struct {
+	host, path string
+	port       int
+	trace      bool
+	useTLS     bool
+}
+
+// echoEndpoints: shared by Check-exit-IP and auto-test so both judge a
+// node by exactly the same path. IP-literal endpoint first (bypasses DNS,
+// so a DNS/DoH problem cannot mask a working node) — but over HTTPS:
+// http://1.1.1.1/cdn-cgi/trace answers 301, not 200, which made v1.2.0
+// auto-test mark every node dead while Check-exit-IP quietly fell back
+// to ipify and succeeded.
+func echoEndpoints() []echoEndpoint {
+	eps := []echoEndpoint{
+		{"1.1.1.1", "/cdn-cgi/trace", 443, true, true},
+		{"api.ipify.org", "/", 80, false, false},
+		{"ifconfig.me", "/ip", 80, false, false},
+		{"checkip.amazonaws.com", "/", 80, false, false},
 	}
 	if h, p, path, ok := echoOverride(); ok {
-		eps = append([]ep{{h, path, p, false}}, eps...)
+		eps = []echoEndpoint{{h, path, p, false, false}}
 	}
+	return eps
+}
+
+// probeEcho tries echo endpoints through a SOCKS port until one answers
+// or the budget runs out. Returns exit IP, elapsed ms, last error.
+func probeEcho(socksPort int, budget time.Duration) (string, int64, error) {
+	deadline := time.Now().Add(budget)
 	var errs []string
-	for _, e := range eps {
+	for _, e := range echoEndpoints() {
+		remain := time.Until(deadline)
+		if remain <= 0 {
+			break
+		}
 		start := time.Now()
-		ip, err := socksHTTP(port, e.host, e.port, e.path, e.trace, 25*time.Second)
+		ip, err := socksHTTP(socksPort, e, remain)
+		if err == nil && ip != "" {
+			return ip, time.Since(start).Milliseconds(), nil
+		}
+		errs = append(errs, fmt.Sprintf("%s: %v", e.host, err))
+	}
+	return "", 0, fmt.Errorf("all echo endpoints failed [%s]", strings.Join(errs, "; "))
+}
+
+func checkSlot(port int) (string, int64, error) {
+	// Generous per-endpoint budget: 25s each, matching v1.1.1 behaviour.
+	var errs []string
+	for _, e := range echoEndpoints() {
+		start := time.Now()
+		ip, err := socksHTTP(port, e, 25*time.Second)
 		if err == nil && ip != "" {
 			return ip, time.Since(start).Milliseconds(), nil
 		}
@@ -368,7 +401,8 @@ func checkSlot(port int) (string, int64, error) {
 	return "", 0, fmt.Errorf("all echo endpoints failed [%s]", strings.Join(errs, "; "))
 }
 
-func socksHTTP(socksPort int, host string, port int, path string, trace bool, timeout time.Duration) (string, error) {
+func socksHTTP(socksPort int, e echoEndpoint, timeout time.Duration) (string, error) {
+	host, port, path, trace := e.host, e.port, e.path, e.trace
 	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", socksPort), 5*time.Second)
 	if err != nil {
 		return "", fmt.Errorf("connect local socks 127.0.0.1:%d (core running?): %w", socksPort, err)
@@ -414,8 +448,16 @@ func socksHTTP(socksPort int, host string, port int, path string, trace bool, ti
 	case 4:
 		io.CopyN(io.Discard, conn, 16+2)
 	}
-	fmt.Fprintf(conn, "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: AllOn-check\r\n\r\n", path, host)
-	br := bufio.NewReader(conn)
+	var rw net.Conn = conn
+	if e.useTLS {
+		tc := tls.Client(conn, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+		if err := tc.Handshake(); err != nil {
+			return "", fmt.Errorf("TLS handshake to echo %s via node: %w", host, err)
+		}
+		rw = tc
+	}
+	fmt.Fprintf(rw, "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: AllOn-check\r\n\r\n", path, host)
+	br := bufio.NewReader(rw)
 	status, err := br.ReadString('\n')
 	if err != nil {
 		return "", fmt.Errorf("read HTTP response via node: %w", err)
@@ -660,7 +702,7 @@ func main() {
 	}
 	log.SetFlags(0)
 	log.SetOutput(logWriter{prefix: "[app] "})
-	appendLog("All On v1.2.0 starting, dir=" + dir)
+	appendLog("All On v1.2.1 starting, dir=" + dir)
 	loadState()
 	mu.Lock()
 	applyLocked() // last auto pick serves immediately; test in background
