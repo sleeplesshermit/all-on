@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/base64"
+	"os"
+	"regexp"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,7 +19,37 @@ import (
 // Node is one resolved proxy node: display name + sing-box outbound object.
 type Node struct {
 	Name     string                 `json:"name"`
-	Outbound map[string]interface{} `json:"outbound"`
+	Core     string                 `json:"core,omitempty"` // "" or "sing-box"; "xray" for XHTTP
+	Outbound map[string]interface{} `json:"outbound,omitempty"`
+	Xray     map[string]interface{} `json:"xray,omitempty"`
+}
+
+// xrayVLESS builds an xray-core outbound for a VLESS+XHTTP node.
+func xrayVLESS(server string, port int, uuid, flow, security, sni, fp, pbk, sid, path, host, mode string, alpn []string, insecure bool) map[string]interface{} {
+	user := map[string]interface{}{"id": uuid, "encryption": "none"}
+	if flow != "" { user["flow"] = flow }
+	xh := map[string]interface{}{}
+	if path != "" { xh["path"] = path }
+	if host != "" { xh["host"] = host }
+	if mode != "" { xh["mode"] = mode }
+	stream := map[string]interface{}{"network": "xhttp", "xhttpSettings": xh}
+	if security == "reality" {
+		stream["security"] = "reality"
+		if fp == "" { fp = "chrome" }
+		stream["realitySettings"] = map[string]interface{}{"serverName": sni, "fingerprint": fp, "publicKey": pbk, "shortId": sid}
+	} else if security == "tls" {
+		stream["security"] = "tls"
+		if fp == "" { fp = "chrome" }
+		tls := map[string]interface{}{"serverName": sni, "fingerprint": fp, "allowInsecure": insecure}
+		if len(alpn) > 0 { tls["alpn"] = alpn }
+		stream["tlsSettings"] = tls
+	}
+	return map[string]interface{}{
+		"protocol": "vless",
+		"settings": map[string]interface{}{"vnext": []interface{}{map[string]interface{}{
+			"address": server, "port": port, "users": []interface{}{user}}}},
+		"streamSettings": stream,
+	}
 }
 
 func b64decode(s string) ([]byte, error) {
@@ -119,6 +151,16 @@ func parseVLESS(u *url.URL) (Node, error) {
 	}
 	if tls := tlsBlock(q, u.Hostname()); tls != nil {
 		out["tls"] = tls
+	}
+	if q.Get("type") == "xhttp" || q.Get("type") == "splithttp" {
+		sni := q.Get("sni"); if sni == "" { sni = u.Hostname() }
+		var alpn []string
+		if a := q.Get("alpn"); a != "" { alpn = strings.Split(a, ",") }
+		x := xrayVLESS(u.Hostname(), portOf(u, 443), u.User.Username(), q.Get("flow"),
+			q.Get("security"), sni, q.Get("fp"), q.Get("pbk"), q.Get("sid"),
+			q.Get("path"), q.Get("host"), q.Get("mode"), alpn,
+			q.Get("allowInsecure") == "1" || q.Get("insecure") == "1")
+		return Node{Name: nameOf(u, "vless "+u.Hostname()), Core: "xray", Xray: x}, nil
 	}
 	tr, err := transportBlock(q)
 	if err != nil {
@@ -327,6 +369,7 @@ type clashProxy struct {
 	Obfs       string                 `yaml:"obfs"`
 	ObfsPass   string                 `yaml:"obfs-password"`
 	Fingerprint string                `yaml:"client-fingerprint"`
+	XHTTPOpts   map[string]interface{} `yaml:"xhttp-opts"`
 }
 
 func (p clashProxy) toNode() (Node, error) {
@@ -428,7 +471,26 @@ func (p clashProxy) toNode() (Node, error) {
 		}
 		out["transport"] = tr
 	case "xhttp", "splithttp":
-		return Node{}, fmt.Errorf("XHTTP transport is not supported by sing-box (xray-only)")
+		if strings.ToLower(p.Type) != "vless" {
+			return Node{}, fmt.Errorf("XHTTP supported for vless nodes only")
+		}
+		get := func(k string) string {
+			if p.XHTTPOpts != nil {
+				if v, ok := p.XHTTPOpts[k].(string); ok { return v }
+			}
+			return ""
+		}
+		sec := ""
+		var pbk, sid string
+		if p.Reality != nil {
+			sec = "reality"
+			pbk = fmt.Sprint(p.Reality["public-key"]); sid = fmt.Sprint(p.Reality["short-id"])
+		} else if p.TLS { sec = "tls" }
+		x := xrayVLESS(p.Server, p.Port, p.UUID, p.Flow, sec, sni, p.Fingerprint,
+			pbk, sid, get("path"), get("host"), get("mode"), p.ALPN, p.SkipVerify)
+		name := p.Name
+		if name == "" { name = p.Type + " " + p.Server }
+		return Node{Name: name, Core: "xray", Xray: x}, nil
 	default:
 		return Node{}, fmt.Errorf("unsupported network %q", p.Network)
 	}
@@ -463,6 +525,13 @@ func ResolveInput(input string) ([]Node, error) {
 	input = strings.TrimSpace(input)
 	if input == "" {
 		return nil, fmt.Errorf("empty input")
+	}
+	if path, ok := localFilePath(input); ok {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("read local file %s: %w", path, err)
+		}
+		return parseSubBody(string(b))
 	}
 	if strings.HasPrefix(input, "http://") || strings.HasPrefix(input, "https://") {
 		body, err := fetchSub(input)
@@ -520,4 +589,24 @@ func parseSubBody(body string) ([]Node, error) {
 		return nil, err
 	}
 	return nil, fmt.Errorf("no supported nodes found in input")
+}
+
+var winPathRe = regexp.MustCompile(`^[A-Za-z]:[\\/]`)
+
+// localFilePath detects a local file input: file:// URL, Windows path
+// (C:\dir\file.yaml), or an existing path on disk.
+func localFilePath(input string) (string, bool) {
+	if strings.HasPrefix(input, "file://") {
+		u, err := url.Parse(input)
+		if err != nil { return "", false }
+		p := u.Path
+		// file:///C:/... -> C:/... on Windows
+		if len(p) >= 3 && p[0] == '/' && p[2] == ':' { p = p[1:] }
+		return p, true
+	}
+	if winPathRe.MatchString(input) { return input, true }
+	if !strings.Contains(input, "://") && !strings.Contains(input, "\n") {
+		if st, err := os.Stat(input); err == nil && !st.IsDir() { return input, true }
+	}
+	return "", false
 }
