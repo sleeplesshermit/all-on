@@ -49,7 +49,17 @@ socks5://127.0.0.1:9005
    - a mihomo/Clash YAML subscription URL,
    - a local file path or file:// URL (mihomo YAML or v2ray text/base64),
      e.g. `C:\TDdownload\config.yaml` — re-read on every Apply.
-   If a subscription has many nodes, pick one from the dropdown.
+   If a subscription has many nodes, pick one from the dropdown — or paste
+   several share links, one per line, into one slot.
+   - **Auto** (v1.2, url-test style): tick Auto and All On tests every node
+     in the slot through a temporary core instance (real HTTP echo, up to 8
+     in parallel), keeps the fastest alive node on the port, re-tests every
+     5 minutes and after a failed exit check, and fails over automatically
+     when the current pick dies. Dropdown shows per-node latency / dead /
+     h3-only skip; ★ marks the current auto pick; **Test now** forces a
+     round. Picking a node manually turns Auto off. XHTTP nodes whose config
+     is `alpn: [h3]`-only and which xray (HTTP/2 over TCP) cannot dial are
+     marked "h3-only skip" and never auto-picked.
 4. Flip the slot on, click **Apply**, then **Check exit IP** to verify.
 5. Point your browser/app at `socks5://127.0.0.1:9001` (etc.). For Brave:
    `--proxy-server="socks5://127.0.0.1:9001"` in the shortcut.
@@ -70,7 +80,7 @@ outbound*, so no local DNS leak. Node server domains resolve locally
 - XHTTP/SplitHTTP nodes run through the bundled xray-core (VLESS+XHTTP from
   share links or mihomo YAML `network: xhttp` + `xhttp-opts`). If `xray.exe`
   is missing next to AllOn.exe, XHTTP slots show a clear error and don't start.
-- Subscription groups/failover are flattened: one chosen node per slot.
+- Subscription groups/rules are flattened: one node per slot at a time (Auto provides url-test-style failover across the slot's nodes).
 - Protocols: VLESS, VMess, Trojan, Shadowsocks, Hysteria2. (No TUIC/Naive
   parsing yet.)
 
