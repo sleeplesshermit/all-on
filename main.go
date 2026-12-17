@@ -48,11 +48,21 @@ var (
 	mu       sync.Mutex
 	coreCmd  *exec.Cmd
 	coreStop chan struct{}
+	xrayCmd  *exec.Cmd
+	xrayStop chan struct{}
 	uiPort   = 19001
 )
 
 func statePath() string  { return filepath.Join(dir, "allon.json") }
 func configPath() string { return filepath.Join(dir, "singbox.json") }
+func xrayConfigPath() string { return filepath.Join(dir, "xray.json") }
+func xrayPath() string {
+	name := "xray"
+	if runtime.GOOS == "windows" { name += ".exe" }
+	if p := os.Getenv("ALLON_XRAY"); p != "" { return p }
+	return filepath.Join(dir, name)
+}
+func xrayAvailable() bool { _, err := os.Stat(xrayPath()); return err == nil }
 func corePath() string {
 	name := "sing-box"
 	if runtime.GOOS == "windows" {
@@ -87,10 +97,13 @@ func saveState() {
 	os.WriteFile(statePath(), b, 0600)
 }
 
-// buildConfig renders the sing-box config for all enabled slots with a node.
-func buildConfig() (map[string]interface{}, int) {
+// buildConfig renders sing-box (front, owns 9001-9005) + xray configs.
+// XHTTP slots: sing-box outbound is SOCKS to a local xray inbound
+// (127.0.0.1:19011+slot); xray only runs when such a slot is enabled.
+func buildConfig() (map[string]interface{}, map[string]interface{}, int, int) {
 	var inbounds, outbounds, rules, dnsServers, dnsRules []interface{}
-	active := 0
+	var xIn, xOut, xRules []interface{}
+	active, xActive := 0, 0
 	for i, slot := range state.Slots {
 		if !slot.Enabled || len(slot.Nodes) == 0 {
 			continue
@@ -105,9 +118,30 @@ func buildConfig() (map[string]interface{}, int) {
 		inbounds = append(inbounds, map[string]interface{}{
 			"type": "socks", "tag": inTag, "listen": "127.0.0.1", "listen_port": slot.Port,
 		})
+		node := slot.Nodes[idx]
 		out := map[string]interface{}{}
-		for k, v := range slot.Nodes[idx].Outbound {
-			out[k] = v
+		if node.Core == "xray" {
+			if !xrayAvailable() {
+				state.Slots[i].Error = "xray.exe missing next to AllOn.exe — XHTTP slot cannot start"
+				continue
+			}
+			xPort := 19011 + i
+			out = map[string]interface{}{"type": "socks", "server": "127.0.0.1",
+				"server_port": xPort, "version": "5"}
+			xo := map[string]interface{}{}
+			for k, v := range node.Xray { xo[k] = v }
+			xo["tag"] = outTag
+			xOut = append(xOut, xo)
+			xIn = append(xIn, map[string]interface{}{
+				"tag": inTag, "listen": "127.0.0.1", "port": xPort, "protocol": "socks",
+				"settings": map[string]interface{}{"udp": true},
+				"sniffing": map[string]interface{}{"enabled": true, "destOverride": []string{"http", "tls"}, "routeOnly": true},
+			})
+			xRules = append(xRules, map[string]interface{}{
+				"type": "field", "inboundTag": []string{inTag}, "outboundTag": outTag})
+			xActive++
+		} else {
+			for k, v := range node.Outbound { out[k] = v }
 		}
 		out["tag"] = outTag
 		outbounds = append(outbounds, out)
@@ -132,7 +166,13 @@ func buildConfig() (map[string]interface{}, int) {
 		"outbounds": outbounds,
 		"route":     map[string]interface{}{"rules": rules, "final": "direct", "default_domain_resolver": "dns-local"},
 	}
-	return cfg, active
+	xcfg := map[string]interface{}{
+		"log":       map[string]interface{}{"loglevel": "warning"},
+		"inbounds":  xIn,
+		"outbounds": xOut,
+		"routing":   map[string]interface{}{"domainStrategy": "AsIs", "rules": xRules},
+	}
+	return cfg, xcfg, active, xActive
 }
 
 func firstDNSTag(servers []interface{}) string {
@@ -145,49 +185,52 @@ func firstDNSTag(servers []interface{}) string {
 // applyLocked (re)starts sing-box to match current state. Caller holds mu.
 func applyLocked() {
 	stopCoreLocked()
-	cfg, active := buildConfig()
+	cfg, xcfg, active, xActive := buildConfig()
 	b, _ := json.MarshalIndent(cfg, "", "  ")
 	os.WriteFile(configPath(), b, 0600)
+	xb, _ := json.MarshalIndent(xcfg, "", "  ")
+	os.WriteFile(xrayConfigPath(), xb, 0600)
 	if active == 0 {
-		log.Printf("no active slots; core stopped")
+		log.Printf("no active slots; cores stopped")
 		return
+	}
+	if xActive > 0 {
+		xstop := make(chan struct{})
+		xrayStop = xstop
+		go supervise("xray", xrayPath(), []string{"run", "-c", xrayConfigPath()}, "xray.log", xstop, &xrayCmd)
 	}
 	stop := make(chan struct{})
 	coreStop = stop
-	go supervise(stop)
+	go supervise("sing-box", corePath(), []string{"run", "-c", configPath()}, "sing-box.log", stop, &coreCmd)
 }
 
 func stopCoreLocked() {
-	if coreStop != nil {
-		close(coreStop)
-		coreStop = nil
-	}
-	if coreCmd != nil && coreCmd.Process != nil {
-		coreCmd.Process.Kill()
-		coreCmd = nil
-	}
+	if coreStop != nil { close(coreStop); coreStop = nil }
+	if coreCmd != nil && coreCmd.Process != nil { coreCmd.Process.Kill(); coreCmd = nil }
+	if xrayStop != nil { close(xrayStop); xrayStop = nil }
+	if xrayCmd != nil && xrayCmd.Process != nil { xrayCmd.Process.Kill(); xrayCmd = nil }
 }
 
-// supervise runs sing-box and restarts it on crash until stop closes.
-func supervise(stop chan struct{}) {
+// supervise runs a core and restarts it on crash until stop closes.
+func supervise(name, bin string, args []string, logName string, stop chan struct{}, slot **exec.Cmd) {
 	for {
-		cmd := exec.Command(corePath(), "run", "-c", configPath())
+		cmd := exec.Command(bin, args...)
 		cmd.Dir = dir
-		logFile, _ := os.OpenFile(filepath.Join(dir, "sing-box.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+		logFile, _ := os.OpenFile(filepath.Join(dir, logName), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 		cmd.Stdout = logFile
 		cmd.Stderr = logFile
 		mu.Lock()
-		coreCmd = cmd
+		*slot = cmd
 		mu.Unlock()
 		err := cmd.Start()
 		if err != nil {
-			log.Printf("start sing-box: %v", err)
+			log.Printf("start %s: %v", name, err)
 			if logFile != nil {
 				logFile.Close()
 			}
 			return
 		}
-		log.Printf("sing-box started (pid %d)", cmd.Process.Pid)
+		log.Printf("%s started (pid %d)", name, cmd.Process.Pid)
 		done := make(chan error, 1)
 		go func() { done <- cmd.Wait() }()
 		select {
@@ -202,7 +245,7 @@ func supervise(stop chan struct{}) {
 			if logFile != nil {
 				logFile.Close()
 			}
-			log.Printf("sing-box exited (%v); restarting in 2s", err)
+			log.Printf("%s exited (%v); restarting in 2s", name, err)
 			select {
 			case <-stop:
 				return
@@ -280,6 +323,7 @@ type slotView struct {
 	Enabled   bool     `json:"enabled"`
 	NodeIndex int      `json:"nodeIndex"`
 	NodeNames []string `json:"nodeNames"`
+	Core      string   `json:"core"`
 	Error     string   `json:"error,omitempty"`
 }
 
@@ -290,6 +334,12 @@ func views() []slotView {
 			NodeIndex: s.NodeIndex, Error: s.Error, NodeNames: []string{}}
 		for _, n := range s.Nodes {
 			v.NodeNames = append(v.NodeNames, n.Name)
+		}
+		v.Core = "sing-box"
+		if len(s.Nodes) > 0 {
+			idx := s.NodeIndex
+			if idx < 0 || idx >= len(s.Nodes) { idx = 0 }
+			if s.Nodes[idx].Core == "xray" { v.Core = "xray" }
 		}
 		out = append(out, v)
 	}
@@ -368,6 +418,24 @@ func handleCheck(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]interface{}{"ip": ip, "ms": ms})
 }
 
+// handleQuit stops the core and exits — the clean way out, since there is
+// no tray icon and closing the tab leaves the proxies running.
+func handleQuit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", 405)
+		return
+	}
+	writeJSON(w, map[string]interface{}{"quitting": true})
+	go func() {
+		time.Sleep(250 * time.Millisecond) // let the response flush
+		mu.Lock()
+		stopCoreLocked()
+		mu.Unlock()
+		log.Printf("quit via UI; core stopped")
+		os.Exit(0)
+	}()
+}
+
 func openBrowser(url string) {
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
@@ -416,6 +484,7 @@ func main() {
 	mux.HandleFunc("/api/state", handleState)
 	mux.HandleFunc("/api/slot", handleSlot)
 	mux.HandleFunc("/api/check", handleCheck)
+	mux.HandleFunc("/api/quit", handleQuit)
 	addr := fmt.Sprintf("127.0.0.1:%d", uiPort)
 	url := "http://" + addr + "/"
 	log.Printf("All On UI at %s (dir %s)", url, dir)
@@ -426,6 +495,10 @@ func main() {
 		}()
 	}
 	if err := http.ListenAndServe(addr, mux); err != nil {
-		log.Fatalf("UI server: %v (already running?)", err)
+		// Most likely a second double-click while already running:
+		// just reopen the UI instead of dying silently.
+		log.Printf("UI server: %v (already running? reopening UI)", err)
+		openBrowser(url)
+		time.Sleep(500 * time.Millisecond)
 	}
 }
