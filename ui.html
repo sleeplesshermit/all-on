@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>All On</title><link rel="icon" href="/favicon.png">
+<title>Gatling Guns</title><link rel="icon" href="/favicon.png">
 <style>
 :root{color-scheme:dark}
 *{box-sizing:border-box}
@@ -35,13 +35,13 @@ button.primary{background:#1f7a46;border-color:#1f7a46;color:#fff}
 .status .err{color:#e06c5b}
 footer{padding:0 22px 20px;color:#5d6572;font-size:12px}
 </style></head><body>
-<header><img src="/favicon.png" width="40" height="40" style="border-radius:9px" alt=""><h1>All On</h1><span>5 SOCKS5 ports · sing-box + xray (XHTTP) dual core · paste node link(s) one per line, subscription, or local file path · Auto = fastest-node picking</span><button style="margin-left:auto" onclick="toggleLog()">Log</button><button onclick="quit()">Quit All On</button></header>
+<header><img src="/favicon.png" width="40" height="40" style="border-radius:9px" alt=""><h1>Gatling Guns</h1><span>6 SOCKS5 ports · sing-box + xray (XHTTP) dual core · paste node link(s) one per line, subscription, or local file path · Auto = fastest-node picking</span><button style="margin-left:auto" onclick="toggleLog()">Log</button><button onclick="quit()">Quit Gatling Guns</button></header>
 <main id="cards"></main>
 <section id="logpanel" style="display:none;margin:0 22px 18px;background:#0b0d10;border:1px solid #262b34;border-radius:12px;padding:12px 14px">
-<div style="display:flex;gap:8px;align-items:center;margin-bottom:8px"><b>Log</b><span style="color:#8b93a1;font-size:12px">allon.log next to the exe · last 200 lines</span>
+<div style="display:flex;gap:8px;align-items:center;margin-bottom:8px"><b>Log</b><span style="color:#8b93a1;font-size:12px">gatling.log next to the exe · last 200 lines</span>
 <button style="margin-left:auto" onclick="loadLog()">Refresh</button><button onclick="copyLog()">Copy</button></div>
 <pre id="logtext" style="margin:0;max-height:340px;overflow:auto;font:11.5px/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-all;color:#c8cdd6">…</pre></section>
-<footer>Point an app at socks5://127.0.0.1:9001 (etc.). State lives in allon.json next to the exe. Closing this tab does not stop the proxies — use Quit All On to stop everything.</footer>
+<footer>Point an app at socks5://127.0.0.1:9090 (etc.). State lives in gatling.json next to the exe. Closing this tab does not stop the proxies — use Quit Gatling Guns to stop everything.</footer>
 <script>
 let slots=[];
 async function load(){const r=await fetch('/api/state');slots=(await r.json()).slots;render();}
@@ -98,9 +98,9 @@ async function check(i){
   }catch(e){st.innerHTML='<span class="err">'+esc(String(e))+'</span>';}
 }
 async function quit(){
-  if(!confirm('Quit All On? All 5 ports stop.'))return;
+  if(!confirm('Quit Gatling Guns? All 6 ports stop.'))return;
   try{await fetch('/api/quit',{method:'POST'});}catch(e){}
-  document.body.innerHTML='<main style="padding:40px 22px"><h1>All On stopped.</h1><p style="color:#8b93a1">All ports are closed. Double-click AllOn.exe to start again — your slots are saved.</p></main>';
+  document.body.innerHTML='<main style="padding:40px 22px"><h1>Gatling Guns stopped.</h1><p style="color:#8b93a1">All ports are closed. Double-click GatlingGuns.exe to start again — your slots are saved.</p></main>';
 }
 async function loadLog(){try{const r=await fetch('/api/log');const d=await r.json();const el=document.getElementById('logtext');el.textContent=(d.lines||[]).join('\n')||'(empty)';el.scrollTop=el.scrollHeight;}catch(e){}}
 function toggleLog(){const p=document.getElementById('logpanel');p.style.display=p.style.display==='none'?'block':'none';if(p.style.display==='block')loadLog();}
