@@ -1,4 +1,4 @@
-module github.com/sleeplesshermit/all-on
+module github.com/sleeplesshermit/gatling-guns
 
 go 1.24
 
