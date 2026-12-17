@@ -52,14 +52,16 @@ socks5://127.0.0.1:9005
    If a subscription has many nodes, pick one from the dropdown — or paste
    several share links, one per line, into one slot.
    - **Auto** (v1.2, url-test style): tick Auto and All On tests every node
-     in the slot through a temporary core instance (real HTTP echo, up to 8
-     in parallel), keeps the fastest alive node on the port, re-tests every
+     in the slot through a temporary core instance (real HTTP echo with the same endpoints/fallbacks
+     as Check exit IP, up to 4 in parallel, 12s per node), keeps the fastest alive node on the port, re-tests every
      5 minutes and after a failed exit check, and fails over automatically
      when the current pick dies. Dropdown shows per-node latency / dead /
      h3-only skip; ★ marks the current auto pick; **Test now** forces a
      round. Picking a node manually turns Auto off. XHTTP nodes whose config
      is `alpn: [h3]`-only and which xray (HTTP/2 over TCP) cannot dial are
-     marked "h3-only skip" and never auto-picked.
+     marked "h3-only skip" and never auto-picked. If every node fails a
+     round, the current pick keeps serving and a warning is logged
+     (per-node failure reasons are in `allon.log`).
 4. Flip the slot on, click **Apply**, then **Check exit IP** to verify.
 5. Point your browser/app at `socks5://127.0.0.1:9001` (etc.). For Brave:
    `--proxy-server="socks5://127.0.0.1:9001"` in the shortcut.
