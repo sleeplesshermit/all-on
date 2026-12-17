@@ -2,13 +2,13 @@ package main
 
 import (
 	"encoding/base64"
-	"os"
-	"regexp"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -27,21 +27,44 @@ type Node struct {
 // xrayVLESS builds an xray-core outbound for a VLESS+XHTTP node.
 func xrayVLESS(server string, port int, uuid, flow, security, sni, fp, pbk, sid, path, host, mode string, alpn []string, insecure bool) map[string]interface{} {
 	user := map[string]interface{}{"id": uuid, "encryption": "none"}
-	if flow != "" { user["flow"] = flow }
+	if flow != "" {
+		user["flow"] = flow
+	}
 	xh := map[string]interface{}{}
-	if path != "" { xh["path"] = path }
-	if host != "" { xh["host"] = host }
-	if mode != "" { xh["mode"] = mode }
+	if path != "" {
+		xh["path"] = path
+	}
+	if host != "" {
+		xh["host"] = host
+	}
+	if mode != "" {
+		xh["mode"] = mode
+	}
 	stream := map[string]interface{}{"network": "xhttp", "xhttpSettings": xh}
 	if security == "reality" {
 		stream["security"] = "reality"
-		if fp == "" { fp = "chrome" }
+		if fp == "" {
+			fp = "chrome"
+		}
 		stream["realitySettings"] = map[string]interface{}{"serverName": sni, "fingerprint": fp, "publicKey": pbk, "shortId": sid}
 	} else if security == "tls" {
 		stream["security"] = "tls"
-		if fp == "" { fp = "chrome" }
+		if fp == "" {
+			fp = "chrome"
+		}
 		tls := map[string]interface{}{"serverName": sni, "fingerprint": fp, "allowInsecure": insecure}
-		if len(alpn) > 0 { tls["alpn"] = alpn }
+		// XHTTP over TLS runs on HTTP/2. Mihomo configs often list alpn:[h3]
+		// (QUIC) which xray would negotiate then fail/EOF. Keep h2 only.
+		var filtered []string
+		for _, a := range alpn {
+			if a == "h2" || a == "http/1.1" {
+				filtered = append(filtered, a)
+			}
+		}
+		if len(filtered) == 0 {
+			filtered = []string{"h2", "http/1.1"}
+		}
+		tls["alpn"] = filtered
 		stream["tlsSettings"] = tls
 	}
 	return map[string]interface{}{
@@ -153,9 +176,14 @@ func parseVLESS(u *url.URL) (Node, error) {
 		out["tls"] = tls
 	}
 	if q.Get("type") == "xhttp" || q.Get("type") == "splithttp" {
-		sni := q.Get("sni"); if sni == "" { sni = u.Hostname() }
+		sni := q.Get("sni")
+		if sni == "" {
+			sni = u.Hostname()
+		}
 		var alpn []string
-		if a := q.Get("alpn"); a != "" { alpn = strings.Split(a, ",") }
+		if a := q.Get("alpn"); a != "" {
+			alpn = strings.Split(a, ",")
+		}
 		x := xrayVLESS(u.Hostname(), portOf(u, 443), u.User.Username(), q.Get("flow"),
 			q.Get("security"), sni, q.Get("fp"), q.Get("pbk"), q.Get("sid"),
 			q.Get("path"), q.Get("host"), q.Get("mode"), alpn,
@@ -348,27 +376,27 @@ func parseLinkList(text string) []Node {
 // ---- mihomo / Clash YAML ----
 
 type clashProxy struct {
-	Name       string                 `yaml:"name"`
-	Type       string                 `yaml:"type"`
-	Server     string                 `yaml:"server"`
-	Port       int                    `yaml:"port"`
-	UUID       string                 `yaml:"uuid"`
-	Password   string                 `yaml:"password"`
-	Cipher     string                 `yaml:"cipher"`
-	Flow       string                 `yaml:"flow"`
-	TLS        bool                   `yaml:"tls"`
-	SNI        string                 `yaml:"servername"`
-	SNIAlt     string                 `yaml:"sni"`
-	SkipVerify bool                   `yaml:"skip-cert-verify"`
-	Network    string                 `yaml:"network"`
-	ALPN       []string               `yaml:"alpn"`
-	AlterID    int                    `yaml:"alterId"`
-	Reality    map[string]interface{} `yaml:"reality-opts"`
-	WSOpts     map[string]interface{} `yaml:"ws-opts"`
-	GRPCOpts   map[string]interface{} `yaml:"grpc-opts"`
-	Obfs       string                 `yaml:"obfs"`
-	ObfsPass   string                 `yaml:"obfs-password"`
-	Fingerprint string                `yaml:"client-fingerprint"`
+	Name        string                 `yaml:"name"`
+	Type        string                 `yaml:"type"`
+	Server      string                 `yaml:"server"`
+	Port        int                    `yaml:"port"`
+	UUID        string                 `yaml:"uuid"`
+	Password    string                 `yaml:"password"`
+	Cipher      string                 `yaml:"cipher"`
+	Flow        string                 `yaml:"flow"`
+	TLS         bool                   `yaml:"tls"`
+	SNI         string                 `yaml:"servername"`
+	SNIAlt      string                 `yaml:"sni"`
+	SkipVerify  bool                   `yaml:"skip-cert-verify"`
+	Network     string                 `yaml:"network"`
+	ALPN        []string               `yaml:"alpn"`
+	AlterID     int                    `yaml:"alterId"`
+	Reality     map[string]interface{} `yaml:"reality-opts"`
+	WSOpts      map[string]interface{} `yaml:"ws-opts"`
+	GRPCOpts    map[string]interface{} `yaml:"grpc-opts"`
+	Obfs        string                 `yaml:"obfs"`
+	ObfsPass    string                 `yaml:"obfs-password"`
+	Fingerprint string                 `yaml:"client-fingerprint"`
 	XHTTPOpts   map[string]interface{} `yaml:"xhttp-opts"`
 }
 
@@ -476,7 +504,9 @@ func (p clashProxy) toNode() (Node, error) {
 		}
 		get := func(k string) string {
 			if p.XHTTPOpts != nil {
-				if v, ok := p.XHTTPOpts[k].(string); ok { return v }
+				if v, ok := p.XHTTPOpts[k].(string); ok {
+					return v
+				}
 			}
 			return ""
 		}
@@ -484,12 +514,17 @@ func (p clashProxy) toNode() (Node, error) {
 		var pbk, sid string
 		if p.Reality != nil {
 			sec = "reality"
-			pbk = fmt.Sprint(p.Reality["public-key"]); sid = fmt.Sprint(p.Reality["short-id"])
-		} else if p.TLS { sec = "tls" }
+			pbk = fmt.Sprint(p.Reality["public-key"])
+			sid = fmt.Sprint(p.Reality["short-id"])
+		} else if p.TLS {
+			sec = "tls"
+		}
 		x := xrayVLESS(p.Server, p.Port, p.UUID, p.Flow, sec, sni, p.Fingerprint,
 			pbk, sid, get("path"), get("host"), get("mode"), p.ALPN, p.SkipVerify)
 		name := p.Name
-		if name == "" { name = p.Type + " " + p.Server }
+		if name == "" {
+			name = p.Type + " " + p.Server
+		}
 		return Node{Name: name, Core: "xray", Xray: x}, nil
 	default:
 		return Node{}, fmt.Errorf("unsupported network %q", p.Network)
@@ -598,15 +633,23 @@ var winPathRe = regexp.MustCompile(`^[A-Za-z]:[\\/]`)
 func localFilePath(input string) (string, bool) {
 	if strings.HasPrefix(input, "file://") {
 		u, err := url.Parse(input)
-		if err != nil { return "", false }
+		if err != nil {
+			return "", false
+		}
 		p := u.Path
 		// file:///C:/... -> C:/... on Windows
-		if len(p) >= 3 && p[0] == '/' && p[2] == ':' { p = p[1:] }
+		if len(p) >= 3 && p[0] == '/' && p[2] == ':' {
+			p = p[1:]
+		}
 		return p, true
 	}
-	if winPathRe.MatchString(input) { return input, true }
+	if winPathRe.MatchString(input) {
+		return input, true
+	}
 	if !strings.Contains(input, "://") && !strings.Contains(input, "\n") {
-		if st, err := os.Stat(input); err == nil && !st.IsDir() { return input, true }
+		if st, err := os.Stat(input); err == nil && !st.IsDir() {
+			return input, true
+		}
 	}
 	return "", false
 }
