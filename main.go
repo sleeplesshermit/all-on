@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,12 +32,16 @@ var faviconPNG []byte
 const numSlots = 5
 
 type Slot struct {
-	Input     string `json:"input"`
-	Port      int    `json:"port"`
-	Enabled   bool   `json:"enabled"`
-	NodeIndex int    `json:"nodeIndex"`
-	Nodes     []Node `json:"nodes,omitempty"`
-	Error     string `json:"error,omitempty"`
+	Input     string   `json:"input"`
+	Port      int      `json:"port"`
+	Enabled   bool     `json:"enabled"`
+	NodeIndex int      `json:"nodeIndex"`
+	Nodes     []Node   `json:"nodes,omitempty"`
+	Error     string   `json:"error,omitempty"`
+	Auto      bool     `json:"auto,omitempty"`
+	Latencies []int    `json:"latencies,omitempty"` // ms; -1 dead, -2 h3-only skip
+	Statuses  []string `json:"statuses,omitempty"`
+	LastTest  int64    `json:"lastTest,omitempty"` // unix seconds
 }
 
 type State struct {
@@ -312,6 +317,27 @@ func supervise(name, bin string, args []string, logName string, stop chan struct
 	}
 }
 
+// echoOverride: ALLON_ECHO=host:port/path (testing / self-hosted echo).
+func echoOverride() (string, int, string, bool) {
+	v := os.Getenv("ALLON_ECHO")
+	if v == "" {
+		return "", 0, "", false
+	}
+	hostport, path := v, "/"
+	if i := strings.Index(v, "/"); i >= 0 {
+		hostport, path = v[:i], v[i:]
+	}
+	h, p, err := net.SplitHostPort(hostport)
+	if err != nil {
+		return "", 0, "", false
+	}
+	n, err := strconv.Atoi(p)
+	if err != nil {
+		return "", 0, "", false
+	}
+	return h, n, path, true
+}
+
 // checkSlot tries several echo endpoints through the slot SOCKS5 port.
 // IP-literal endpoint first: bypasses DNS entirely, so a DNS/DoH problem
 // cannot mask a working node (v1.1.0 bare "EOF" failure mode).
@@ -326,10 +352,13 @@ func checkSlot(port int) (string, int64, error) {
 		{"api.ipify.org", "/", 80, false},
 		{"ifconfig.me", "/ip", 80, false},
 	}
+	if h, p, path, ok := echoOverride(); ok {
+		eps = append([]ep{{h, path, p, false}}, eps...)
+	}
 	var errs []string
 	for _, e := range eps {
 		start := time.Now()
-		ip, err := socksHTTP(port, e.host, e.port, e.path, e.trace)
+		ip, err := socksHTTP(port, e.host, e.port, e.path, e.trace, 25*time.Second)
 		if err == nil && ip != "" {
 			return ip, time.Since(start).Milliseconds(), nil
 		}
@@ -339,13 +368,13 @@ func checkSlot(port int) (string, int64, error) {
 	return "", 0, fmt.Errorf("all echo endpoints failed [%s]", strings.Join(errs, "; "))
 }
 
-func socksHTTP(socksPort int, host string, port int, path string, trace bool) (string, error) {
+func socksHTTP(socksPort int, host string, port int, path string, trace bool, timeout time.Duration) (string, error) {
 	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", socksPort), 5*time.Second)
 	if err != nil {
 		return "", fmt.Errorf("connect local socks 127.0.0.1:%d (core running?): %w", socksPort, err)
 	}
 	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(25 * time.Second))
+	conn.SetDeadline(time.Now().Add(timeout))
 	if _, err := conn.Write([]byte{5, 1, 0}); err != nil {
 		return "", fmt.Errorf("socks greeting write: %w", err)
 	}
@@ -427,13 +456,22 @@ type slotView struct {
 	NodeNames []string `json:"nodeNames"`
 	Core      string   `json:"core"`
 	Error     string   `json:"error,omitempty"`
+	Auto      bool     `json:"auto"`
+	Latencies []int    `json:"latencies"`
+	Statuses  []string `json:"statuses"`
+	LastTest  string   `json:"lastTest,omitempty"`
+	Testing   bool     `json:"testing"`
 }
 
 func views() []slotView {
 	var out []slotView
 	for i, s := range state.Slots {
 		v := slotView{Index: i, Input: s.Input, Port: s.Port, Enabled: s.Enabled,
-			NodeIndex: s.NodeIndex, Error: s.Error, NodeNames: []string{}}
+			NodeIndex: s.NodeIndex, Error: s.Error, NodeNames: []string{},
+			Auto: s.Auto, Latencies: s.Latencies, Statuses: s.Statuses, Testing: slotTesting[i]}
+		if s.LastTest > 0 {
+			v.LastTest = time.Unix(s.LastTest, 0).Format("15:04:05")
+		}
 		for _, n := range s.Nodes {
 			v.NodeNames = append(v.NodeNames, n.Name)
 		}
@@ -470,6 +508,7 @@ func handleSlot(w http.ResponseWriter, r *http.Request) {
 		Port      int    `json:"port"`
 		Enabled   bool   `json:"enabled"`
 		NodeIndex int    `json:"nodeIndex"`
+		Auto      bool   `json:"auto"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Index < 0 || req.Index >= numSlots {
 		http.Error(w, "bad request", 400)
@@ -484,12 +523,17 @@ func handleSlot(w http.ResponseWriter, r *http.Request) {
 	mu.Lock()
 	defer mu.Unlock()
 	slot := &state.Slots[req.Index]
+	prevInput := slot.Input
 	slot.Input = req.Input
 	if req.Port > 0 {
 		slot.Port = req.Port
 	}
 	slot.Enabled = req.Enabled
-	slot.NodeIndex = req.NodeIndex
+	slot.Auto = req.Auto
+	// Keep last auto pick when input unchanged; manual pick arrives with Auto=false.
+	if !(req.Auto && prevInput == req.Input && slot.NodeIndex < len(nodes)) {
+		slot.NodeIndex = req.NodeIndex
+	}
 	slot.Error = ""
 	if resolveErr != nil {
 		slot.Error = resolveErr.Error()
@@ -498,6 +542,11 @@ func handleSlot(w http.ResponseWriter, r *http.Request) {
 		slot.Nodes = nodes
 		if slot.NodeIndex >= len(nodes) {
 			slot.NodeIndex = 0
+		}
+		if len(slot.Latencies) != len(nodes) {
+			slot.Latencies = nil
+			slot.Statuses = nil
+			slot.LastTest = 0
 		}
 	}
 	if resolveErr != nil {
@@ -512,7 +561,15 @@ func handleSlot(w http.ResponseWriter, r *http.Request) {
 	}
 	saveState()
 	applyLocked()
+	idx := req.Index
+	auto := slot.Auto && slot.Enabled && len(slot.Nodes) > 1
 	writeJSON(w, map[string]interface{}{"slots": views()})
+	mu.Unlock()
+	if auto {
+		go testSlotAuto(idx, "apply")
+	}
+	// handleSlot historically returned under lock via defer; emulate:
+	mu.Lock()
 }
 
 func handleCheck(w http.ResponseWriter, r *http.Request) {
@@ -529,6 +586,12 @@ func handleCheck(w http.ResponseWriter, r *http.Request) {
 	ip, ms, err := checkSlot(port)
 	if err != nil {
 		appendLog(fmt.Sprintf("slot %d check FAILED port=%d: %v", req.Index+1, port, err))
+		mu.Lock()
+		auto := state.Slots[req.Index].Auto && state.Slots[req.Index].Enabled
+		mu.Unlock()
+		if auto {
+			go testSlotAuto(req.Index, "check-failed")
+		}
 		writeJSON(w, map[string]interface{}{"error": err.Error() + " — open Log below for core-side cause"})
 		return
 	}
@@ -597,11 +660,17 @@ func main() {
 	}
 	log.SetFlags(0)
 	log.SetOutput(logWriter{prefix: "[app] "})
-	appendLog("All On v1.1.1 starting, dir=" + dir)
+	appendLog("All On v1.2.0 starting, dir=" + dir)
 	loadState()
 	mu.Lock()
-	applyLocked()
+	applyLocked() // last auto pick serves immediately; test in background
 	mu.Unlock()
+	go autoLoop()
+	for i, s := range state.Slots {
+		if s.Auto && s.Enabled && len(s.Nodes) > 1 {
+			go testSlotAuto(i, "startup")
+		}
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -615,6 +684,7 @@ func main() {
 	mux.HandleFunc("/api/state", handleState)
 	mux.HandleFunc("/api/slot", handleSlot)
 	mux.HandleFunc("/api/check", handleCheck)
+	mux.HandleFunc("/api/test", handleTest)
 	mux.HandleFunc("/api/quit", handleQuit)
 	mux.HandleFunc("/api/log", handleLog)
 	addr := fmt.Sprintf("127.0.0.1:%d", uiPort)
