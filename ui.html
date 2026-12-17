@@ -35,9 +35,9 @@ button.primary{background:#1f7a46;border-color:#1f7a46;color:#fff}
 .status .err{color:#e06c5b}
 footer{padding:0 22px 20px;color:#5d6572;font-size:12px}
 </style></head><body>
-<header><img src="/favicon.png" width="40" height="40" style="border-radius:9px" alt=""><h1>All On</h1><span>5 SOCKS5 ports · one sing-box core · paste a node link or subscription, flip the switch</span></header>
+<header><img src="/favicon.png" width="40" height="40" style="border-radius:9px" alt=""><h1>All On</h1><span>5 SOCKS5 ports · sing-box + xray (XHTTP) dual core · paste a node link, subscription, or local file path</span><button style="margin-left:auto" onclick="quit()">Quit All On</button></header>
 <main id="cards"></main>
-<footer>Point an app at socks5://127.0.0.1:9001 (etc.). State lives in allon.json next to the exe. Closing this tab does not stop the proxies.</footer>
+<footer>Point an app at socks5://127.0.0.1:9001 (etc.). State lives in allon.json next to the exe. Closing this tab does not stop the proxies — use Quit All On to stop everything.</footer>
 <script>
 let slots=[];
 async function load(){const r=await fetch('/api/state');slots=(await r.json()).slots;render();}
@@ -47,9 +47,10 @@ function render(){
   <section class="card ${s.enabled&&s.nodeNames.length?'on':''}" id="card-${s.index}">
     <div class="top"><span class="dot"></span>
       <span class="port"><small>socks5://127.0.0.1:</small>${s.port}</span>
+      <span style="font-size:11px;padding:2px 8px;border-radius:99px;border:1px solid ${s.core==='xray'?'#7a5a1f':'#2f6f4f'};color:${s.core==='xray'?'#e0b45b':'#3ecf7a'}">${s.core}</span>
       <label class="switch"><input type="checkbox" id="en-${s.index}" ${s.enabled?'checked':''} onchange="save(${s.index})"><span class="track"></span></label>
     </div>
-    <textarea id="in-${s.index}" placeholder="vless://… / vmess://… / trojan://… / ss://… / hysteria2://…&#10;or a v2ray / mihomo subscription URL" spellcheck="false">${esc(s.input)}</textarea>
+    <textarea id="in-${s.index}" placeholder="vless://… / vmess://… / trojan://… / ss://… / hysteria2://…&#10;or a v2ray / mihomo subscription URL&#10;or a local file path, e.g. C:\TDdownload\config.yaml" spellcheck="false">${esc(s.input)}</textarea>
     <div class="row">
       <select id="node-${s.index}" onchange="save(${s.index})" ${s.nodeNames.length?'':'disabled'}>
         ${s.nodeNames.length?s.nodeNames.map((n,i)=>`<option value="${i}" ${i===s.nodeIndex?'selected':''}>${esc(n)}</option>`).join(''):'<option>no node yet</option>'}
@@ -81,6 +82,11 @@ async function check(i){
     const d=await r.json();
     st.innerHTML=d.error?'<span class="err">'+esc(d.error)+'</span>':`exit IP <b>${esc(d.ip.trim())}</b> · ${d.ms} ms`;
   }catch(e){st.innerHTML='<span class="err">'+esc(String(e))+'</span>';}
+}
+async function quit(){
+  if(!confirm('Quit All On? All 5 ports stop.'))return;
+  try{await fetch('/api/quit',{method:'POST'});}catch(e){}
+  document.body.innerHTML='<main style="padding:40px 22px"><h1>All On stopped.</h1><p style="color:#8b93a1">All ports are closed. Double-click AllOn.exe to start again — your slots are saved.</p></main>';
 }
 load();
 </script></body></html>
