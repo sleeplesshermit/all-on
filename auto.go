@@ -21,8 +21,10 @@ var slotTesting [numSlots]bool
 
 const (
 	autoInterval = 5 * time.Minute
-	testTimeout  = 6 * time.Second
-	testParallel = 8
+	// Per-node budget across echo fallbacks. 6s single-endpoint was too
+	// tight for WS+TLS via CF preferred IPs from China under concurrency.
+	testTimeout  = 12 * time.Second
+	testParallel = 4
 	maxTestNodes = 64
 )
 
@@ -54,9 +56,11 @@ func freePort() int {
 }
 
 // testNodes runs temp sing-box/xray instances covering nodes and returns
-// latency ms per node (-1 dead, -2 h3-only skip after failed xray dial).
-func testNodes(nodes []Node) []int {
+// latency ms per node (-1 dead, -2 h3-only skip after failed xray dial)
+// plus the verbatim failure reason per dead node.
+func testNodes(nodes []Node) ([]int, []string) {
 	lat := make([]int, len(nodes))
+	reasons := make([]string, len(nodes))
 	ports := make([]int, len(nodes))
 	for i := range lat {
 		lat[i] = -1
@@ -147,15 +151,21 @@ func testNodes(nodes []Node) []int {
 		}
 	}
 	// wait for temp inbounds
-	deadline := time.Now().Add(4 * time.Second)
+	deadline := time.Now().Add(6 * time.Second)
 	for _, j := range jobs {
+		up := false
 		for time.Now().Before(deadline) {
 			c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", j.port), 300*time.Millisecond)
 			if err == nil {
 				c.Close()
+				up = true
 				break
 			}
 			time.Sleep(100 * time.Millisecond)
+		}
+		if !up {
+			reasons[j.idx] = fmt.Sprintf("temp test inbound 127.0.0.1:%d never listened (temp core failed to start? see [test-singbox]/[test-xray] log lines)", j.port)
+			appendLog(fmt.Sprintf("auto-test node %q: %s", nodes[j.idx].Name, reasons[j.idx]))
 		}
 	}
 	sem := make(chan struct{}, testParallel)
@@ -166,21 +176,24 @@ func testNodes(nodes []Node) []int {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			start := time.Now()
-			host, eport, path, trace := "1.1.1.1", 80, "/cdn-cgi/trace", true
-			if h, p, pa, ok := echoOverride(); ok {
-				host, eport, path, trace = h, p, pa, false
+			if reasons[j.idx] != "" {
+				return // temp inbound never came up; already logged
 			}
-			_, err := socksHTTP(j.port, host, eport, path, trace, testTimeout)
+			// Same echo endpoints + fallbacks as Check-exit-IP.
+			_, ms, err := probeEcho(j.port, testTimeout)
 			if err == nil {
-				lat[j.idx] = int(time.Since(start).Milliseconds())
-			} else if nodes[j.idx].H3Only {
-				lat[j.idx] = -2 // xray h2/TCP dial failed on h3-only node
+				lat[j.idx] = int(ms)
+			} else {
+				reasons[j.idx] = err.Error()
+				appendLog(fmt.Sprintf("auto-test node %q dead: %v", nodes[j.idx].Name, err))
+				if nodes[j.idx].H3Only {
+					lat[j.idx] = -2 // xray h2/TCP dial failed on h3-only node
+				}
 			}
 		}(j)
 	}
 	wg.Wait()
-	return lat
+	return lat, reasons
 }
 
 func startTemp(bin string, args []string, cfg map[string]interface{}, name string) (*exec.Cmd, string) {
@@ -232,7 +245,7 @@ func testSlotAuto(idx int, why string) {
 	current := state.Slots[idx].NodeIndex
 	mu.Unlock()
 
-	lat := testNodes(nodes)
+	lat, _ := testNodes(nodes)
 
 	mu.Lock()
 	slotTesting[idx] = false
@@ -258,13 +271,19 @@ func testSlotAuto(idx int, why string) {
 	}
 	slot.LastTest = time.Now().Unix()
 	pick := pickFastest(lat, current)
+	if pick < 0 {
+		// Every node failed this round: keep the current pick serving.
+		// A test-harness/echo outage must never switch to a dead node.
+		appendLog(fmt.Sprintf("slot %d auto (%s): WARNING all %d node(s) failed test; keeping current pick %q serving — see auto-test dead reasons above",
+			idx+1, why, len(nodes), nodes[slot.NodeIndex].Name))
+	}
 	switched := false
 	if pick >= 0 && slot.Auto && pick != slot.NodeIndex {
 		appendLog(fmt.Sprintf("slot %d auto (%s): switch %q -> %q (%dms), %d/%d alive",
 			idx+1, why, nodes[slot.NodeIndex].Name, nodes[pick].Name, lat[pick], alive, len(nodes)))
 		slot.NodeIndex = pick
 		switched = true
-	} else {
+	} else if pick >= 0 {
 		appendLog(fmt.Sprintf("slot %d auto (%s): keep %q, %d/%d alive",
 			idx+1, why, nodes[slot.NodeIndex].Name, alive, len(nodes)))
 	}
@@ -283,7 +302,7 @@ func handleTest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", 400)
 		return
 	}
-	// synchronous: UI shows "testing…" (bounded by batches x 6s)
+	// synchronous: UI shows "testing…" (bounded by batches x 12s)
 	testSlotAuto(req.Index, "manual")
 	mu.Lock()
 	defer mu.Unlock()
