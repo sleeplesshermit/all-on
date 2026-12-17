@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 )
@@ -53,13 +54,61 @@ var (
 	uiPort   = 19001
 )
 
-func statePath() string  { return filepath.Join(dir, "allon.json") }
-func configPath() string { return filepath.Join(dir, "singbox.json") }
+// ---- unified log: allon.log next to exe, capped ~1MB ----
+var logMu sync.Mutex
+var logBuf []string
+
+type logWriter struct{ prefix string }
+
+func (w logWriter) Write(b []byte) (int, error) {
+	for _, line := range strings.Split(strings.TrimRight(string(b), "\r\n"), "\n") {
+		if strings.TrimSpace(line) != "" {
+			appendLog(w.prefix + line)
+		}
+	}
+	return len(b), nil
+}
+func appendLog(line string) {
+	stamp := time.Now().Format("2006-01-02 15:04:05")
+	entry := stamp + " " + line
+	logMu.Lock()
+	defer logMu.Unlock()
+	logBuf = append(logBuf, entry)
+	if len(logBuf) > 500 {
+		logBuf = logBuf[len(logBuf)-500:]
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "allon.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	if st, err := f.Stat(); err == nil && st.Size() > 1<<20 {
+		f.Truncate(0)
+		f.Seek(0, 0)
+	}
+	fmt.Fprintln(f, entry)
+}
+func logTail(n int) []string {
+	logMu.Lock()
+	defer logMu.Unlock()
+	// merge on-disk tail (covers pre-restart) if buffer short
+	if len(logBuf) >= n {
+		return append([]string{}, logBuf[len(logBuf)-n:]...)
+	}
+	return append([]string{}, logBuf...)
+}
+
+func statePath() string      { return filepath.Join(dir, "allon.json") }
+func configPath() string     { return filepath.Join(dir, "singbox.json") }
 func xrayConfigPath() string { return filepath.Join(dir, "xray.json") }
 func xrayPath() string {
 	name := "xray"
-	if runtime.GOOS == "windows" { name += ".exe" }
-	if p := os.Getenv("ALLON_XRAY"); p != "" { return p }
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	if p := os.Getenv("ALLON_XRAY"); p != "" {
+		return p
+	}
 	return filepath.Join(dir, name)
 }
 func xrayAvailable() bool { _, err := os.Stat(xrayPath()); return err == nil }
@@ -129,7 +178,9 @@ func buildConfig() (map[string]interface{}, map[string]interface{}, int, int) {
 			out = map[string]interface{}{"type": "socks", "server": "127.0.0.1",
 				"server_port": xPort, "version": "5"}
 			xo := map[string]interface{}{}
-			for k, v := range node.Xray { xo[k] = v }
+			for k, v := range node.Xray {
+				xo[k] = v
+			}
 			xo["tag"] = outTag
 			xOut = append(xOut, xo)
 			xIn = append(xIn, map[string]interface{}{
@@ -141,7 +192,9 @@ func buildConfig() (map[string]interface{}, map[string]interface{}, int, int) {
 				"type": "field", "inboundTag": []string{inTag}, "outboundTag": outTag})
 			xActive++
 		} else {
-			for k, v := range node.Outbound { out[k] = v }
+			for k, v := range node.Outbound {
+				out[k] = v
+			}
 		}
 		out["tag"] = outTag
 		outbounds = append(outbounds, out)
@@ -160,14 +213,14 @@ func buildConfig() (map[string]interface{}, map[string]interface{}, int, int) {
 	// the per-slot remote DNS above.
 	dnsServers = append(dnsServers, map[string]interface{}{"type": "local", "tag": "dns-local"})
 	cfg := map[string]interface{}{
-		"log":       map[string]interface{}{"level": "warn", "timestamp": true},
+		"log":       map[string]interface{}{"level": "info", "timestamp": true},
 		"dns":       map[string]interface{}{"servers": dnsServers, "rules": dnsRules, "final": firstDNSTag(dnsServers)},
 		"inbounds":  inbounds,
 		"outbounds": outbounds,
 		"route":     map[string]interface{}{"rules": rules, "final": "direct", "default_domain_resolver": "dns-local"},
 	}
 	xcfg := map[string]interface{}{
-		"log":       map[string]interface{}{"loglevel": "warning"},
+		"log":       map[string]interface{}{"loglevel": "info"},
 		"inbounds":  xIn,
 		"outbounds": xOut,
 		"routing":   map[string]interface{}{"domainStrategy": "AsIs", "rules": xRules},
@@ -186,12 +239,13 @@ func firstDNSTag(servers []interface{}) string {
 func applyLocked() {
 	stopCoreLocked()
 	cfg, xcfg, active, xActive := buildConfig()
+	appendLog(fmt.Sprintf("apply: %d active slot(s), %d xray/XHTTP", active, xActive))
 	b, _ := json.MarshalIndent(cfg, "", "  ")
 	os.WriteFile(configPath(), b, 0600)
 	xb, _ := json.MarshalIndent(xcfg, "", "  ")
 	os.WriteFile(xrayConfigPath(), xb, 0600)
 	if active == 0 {
-		log.Printf("no active slots; cores stopped")
+		appendLog("no active slots; cores stopped")
 		return
 	}
 	if xActive > 0 {
@@ -205,10 +259,22 @@ func applyLocked() {
 }
 
 func stopCoreLocked() {
-	if coreStop != nil { close(coreStop); coreStop = nil }
-	if coreCmd != nil && coreCmd.Process != nil { coreCmd.Process.Kill(); coreCmd = nil }
-	if xrayStop != nil { close(xrayStop); xrayStop = nil }
-	if xrayCmd != nil && xrayCmd.Process != nil { xrayCmd.Process.Kill(); xrayCmd = nil }
+	if coreStop != nil {
+		close(coreStop)
+		coreStop = nil
+	}
+	if coreCmd != nil && coreCmd.Process != nil {
+		coreCmd.Process.Kill()
+		coreCmd = nil
+	}
+	if xrayStop != nil {
+		close(xrayStop)
+		xrayStop = nil
+	}
+	if xrayCmd != nil && xrayCmd.Process != nil {
+		xrayCmd.Process.Kill()
+		xrayCmd = nil
+	}
 }
 
 // supervise runs a core and restarts it on crash until stop closes.
@@ -216,36 +282,27 @@ func supervise(name, bin string, args []string, logName string, stop chan struct
 	for {
 		cmd := exec.Command(bin, args...)
 		cmd.Dir = dir
-		logFile, _ := os.OpenFile(filepath.Join(dir, logName), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-		cmd.Stdout = logFile
-		cmd.Stderr = logFile
+		hideWindow(cmd)
+		cmd.Stdout = logWriter{prefix: "[" + name + "] "}
+		cmd.Stderr = logWriter{prefix: "[" + name + "] "}
 		mu.Lock()
 		*slot = cmd
 		mu.Unlock()
 		err := cmd.Start()
 		if err != nil {
-			log.Printf("start %s: %v", name, err)
-			if logFile != nil {
-				logFile.Close()
-			}
+			appendLog(fmt.Sprintf("start %s FAILED: %v (bin=%s)", name, err, bin))
 			return
 		}
-		log.Printf("%s started (pid %d)", name, cmd.Process.Pid)
+		appendLog(fmt.Sprintf("%s started (pid %d)", name, cmd.Process.Pid))
 		done := make(chan error, 1)
 		go func() { done <- cmd.Wait() }()
 		select {
 		case <-stop:
 			cmd.Process.Kill()
 			<-done
-			if logFile != nil {
-				logFile.Close()
-			}
 			return
 		case err := <-done:
-			if logFile != nil {
-				logFile.Close()
-			}
-			log.Printf("%s exited (%v); restarting in 2s", name, err)
+			appendLog(fmt.Sprintf("%s exited (%v); restarting in 2s — see [%s] lines above for cause", name, err, name))
 			select {
 			case <-stop:
 				return
@@ -255,35 +312,68 @@ func supervise(name, bin string, args []string, logName string, stop chan struct
 	}
 }
 
-// checkSlot dials api.ipify.org through the slot's SOCKS5 port.
+// checkSlot tries several echo endpoints through the slot SOCKS5 port.
+// IP-literal endpoint first: bypasses DNS entirely, so a DNS/DoH problem
+// cannot mask a working node (v1.1.0 bare "EOF" failure mode).
 func checkSlot(port int) (string, int64, error) {
-	start := time.Now()
-	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 5*time.Second)
+	type ep struct {
+		host, path string
+		port       int
+		trace      bool
+	}
+	eps := []ep{
+		{"1.1.1.1", "/cdn-cgi/trace", 80, true},
+		{"api.ipify.org", "/", 80, false},
+		{"ifconfig.me", "/ip", 80, false},
+	}
+	var errs []string
+	for _, e := range eps {
+		start := time.Now()
+		ip, err := socksHTTP(port, e.host, e.port, e.path, e.trace)
+		if err == nil && ip != "" {
+			return ip, time.Since(start).Milliseconds(), nil
+		}
+		errs = append(errs, fmt.Sprintf("%s: %v", e.host, err))
+		appendLog(fmt.Sprintf("check via %s failed: %v", e.host, err))
+	}
+	return "", 0, fmt.Errorf("all echo endpoints failed [%s]", strings.Join(errs, "; "))
+}
+
+func socksHTTP(socksPort int, host string, port int, path string, trace bool) (string, error) {
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", socksPort), 5*time.Second)
 	if err != nil {
-		return "", 0, fmt.Errorf("connect socks: %w", err)
+		return "", fmt.Errorf("connect local socks 127.0.0.1:%d (core running?): %w", socksPort, err)
 	}
 	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(15 * time.Second))
-	// SOCKS5 greeting + CONNECT api.ipify.org:80
+	conn.SetDeadline(time.Now().Add(25 * time.Second))
 	if _, err := conn.Write([]byte{5, 1, 0}); err != nil {
-		return "", 0, err
+		return "", fmt.Errorf("socks greeting write: %w", err)
 	}
 	buf := make([]byte, 2)
-	if _, err := io.ReadFull(conn, buf); err != nil || buf[0] != 5 || buf[1] != 0 {
-		return "", 0, fmt.Errorf("socks greeting failed")
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		return "", fmt.Errorf("socks greeting read: %w", err)
 	}
-	host := "api.ipify.org"
-	req := []byte{5, 1, 0, 3, byte(len(host))}
-	req = append(req, host...)
-	var p [2]byte
-	binary.BigEndian.PutUint16(p[:], 80)
-	req = append(req, p[:]...)
+	if buf[0] != 5 || buf[1] != 0 {
+		return "", fmt.Errorf("socks greeting rejected %v", buf)
+	}
+	var req []byte
+	if ip := net.ParseIP(host); ip != nil && ip.To4() != nil {
+		req = append([]byte{5, 1, 0, 1}, ip.To4()...)
+	} else {
+		req = append([]byte{5, 1, 0, 3, byte(len(host))}, host...)
+	}
+	var pb [2]byte
+	binary.BigEndian.PutUint16(pb[:], uint16(port))
+	req = append(req, pb[:]...)
 	if _, err := conn.Write(req); err != nil {
-		return "", 0, err
+		return "", fmt.Errorf("socks connect write: %w", err)
 	}
 	head := make([]byte, 4)
-	if _, err := io.ReadFull(conn, head); err != nil || head[1] != 0 {
-		return "", 0, fmt.Errorf("socks connect failed (code %d)", head[1])
+	if _, err := io.ReadFull(conn, head); err != nil {
+		return "", fmt.Errorf("socks connect read (node/core dropped connection): %w", err)
+	}
+	if head[1] != 0 {
+		return "", fmt.Errorf("socks connect refused by core, reply code %d", head[1])
 	}
 	switch head[3] {
 	case 1:
@@ -295,23 +385,35 @@ func checkSlot(port int) (string, int64, error) {
 	case 4:
 		io.CopyN(io.Discard, conn, 16+2)
 	}
-	fmt.Fprintf(conn, "GET / HTTP/1.0\r\nHost: %s\r\n\r\n", host)
+	fmt.Fprintf(conn, "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: AllOn-check\r\n\r\n", path, host)
 	br := bufio.NewReader(conn)
 	status, err := br.ReadString('\n')
 	if err != nil {
-		return "", 0, err
+		return "", fmt.Errorf("read HTTP response via node: %w", err)
 	}
-	_ = status
-	// skip headers
+	if !strings.Contains(status, " 200") {
+		return "", fmt.Errorf("echo endpoint HTTP status %q", strings.TrimSpace(status))
+	}
 	for {
 		line, err := br.ReadString('\n')
 		if err != nil || line == "\r\n" || line == "\n" {
 			break
 		}
 	}
-	body, _ := io.ReadAll(io.LimitReader(br, 256))
-	ip := string(body)
-	return ip, time.Since(start).Milliseconds(), nil
+	body, _ := io.ReadAll(io.LimitReader(br, 4096))
+	text := strings.TrimSpace(string(body))
+	if trace {
+		for _, line := range strings.Split(text, "\n") {
+			if strings.HasPrefix(line, "ip=") {
+				return strings.TrimSpace(line[3:]), nil
+			}
+		}
+		return "", fmt.Errorf("trace response had no ip= line")
+	}
+	if net.ParseIP(text) == nil {
+		return "", fmt.Errorf("echo response not an IP: %.60q", text)
+	}
+	return text, nil
 }
 
 // ---- HTTP API ----
@@ -338,8 +440,12 @@ func views() []slotView {
 		v.Core = "sing-box"
 		if len(s.Nodes) > 0 {
 			idx := s.NodeIndex
-			if idx < 0 || idx >= len(s.Nodes) { idx = 0 }
-			if s.Nodes[idx].Core == "xray" { v.Core = "xray" }
+			if idx < 0 || idx >= len(s.Nodes) {
+				idx = 0
+			}
+			if s.Nodes[idx].Core == "xray" {
+				v.Core = "xray"
+			}
 		}
 		out = append(out, v)
 	}
@@ -394,6 +500,16 @@ func handleSlot(w http.ResponseWriter, r *http.Request) {
 			slot.NodeIndex = 0
 		}
 	}
+	if resolveErr != nil {
+		appendLog(fmt.Sprintf("slot %d resolve FAILED: %v", req.Index+1, resolveErr))
+	} else if len(nodes) > 0 {
+		appendLog(fmt.Sprintf("slot %d resolved %d node(s), selected #%d core=%s enabled=%v port=%d", req.Index+1, len(nodes), slot.NodeIndex, func() string {
+			if nodes[slot.NodeIndex].Core == "xray" {
+				return "xray"
+			}
+			return "sing-box"
+		}(), slot.Enabled, slot.Port))
+	}
 	saveState()
 	applyLocked()
 	writeJSON(w, map[string]interface{}{"slots": views()})
@@ -412,14 +528,30 @@ func handleCheck(w http.ResponseWriter, r *http.Request) {
 	mu.Unlock()
 	ip, ms, err := checkSlot(port)
 	if err != nil {
-		writeJSON(w, map[string]interface{}{"error": err.Error()})
+		appendLog(fmt.Sprintf("slot %d check FAILED port=%d: %v", req.Index+1, port, err))
+		writeJSON(w, map[string]interface{}{"error": err.Error() + " — open Log below for core-side cause"})
 		return
 	}
+	appendLog(fmt.Sprintf("slot %d check OK exit=%s %dms", req.Index+1, strings.TrimSpace(ip), ms))
 	writeJSON(w, map[string]interface{}{"ip": ip, "ms": ms})
 }
 
 // handleQuit stops the core and exits — the clean way out, since there is
 // no tray icon and closing the tab leaves the proxies running.
+func handleLog(w http.ResponseWriter, r *http.Request) {
+	lines := logTail(200)
+	if len(lines) == 0 {
+		if b, err := os.ReadFile(filepath.Join(dir, "allon.log")); err == nil {
+			all := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
+			if len(all) > 200 {
+				all = all[len(all)-200:]
+			}
+			lines = all
+		}
+	}
+	writeJSON(w, map[string]interface{}{"lines": lines})
+}
+
 func handleQuit(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST only", 405)
@@ -463,10 +595,9 @@ func main() {
 	if d := os.Getenv("ALLON_DIR"); d != "" {
 		dir = d
 	}
-	logFile, _ := os.OpenFile(filepath.Join(dir, "allon.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-	if logFile != nil {
-		log.SetOutput(io.MultiWriter(os.Stderr, logFile))
-	}
+	log.SetFlags(0)
+	log.SetOutput(logWriter{prefix: "[app] "})
+	appendLog("All On v1.1.1 starting, dir=" + dir)
 	loadState()
 	mu.Lock()
 	applyLocked()
@@ -485,6 +616,7 @@ func main() {
 	mux.HandleFunc("/api/slot", handleSlot)
 	mux.HandleFunc("/api/check", handleCheck)
 	mux.HandleFunc("/api/quit", handleQuit)
+	mux.HandleFunc("/api/log", handleLog)
 	addr := fmt.Sprintf("127.0.0.1:%d", uiPort)
 	url := "http://" + addr + "/"
 	log.Printf("All On UI at %s (dir %s)", url, dir)
