@@ -16,15 +16,22 @@ socks5://127.0.0.1:9005
 
 ## How it works
 
-- One [sing-box](https://github.com/SagerNet/sing-box) core process serves all
-  five slots (5 SOCKS inbounds, each routed to its slot's outbound).
+- Dual core (v1.1): one [sing-box](https://github.com/SagerNet/sing-box)
+  process owns all five SOCKS ports (9001-9005). Slots whose node uses
+  XHTTP/SplitHTTP transport are handed to a bundled
+  [xray-core](https://github.com/XTLS/Xray-core) process (sing-box outbound =
+  SOCKS to a local xray inbound on 127.0.0.1:19011+slot). xray only starts
+  when an XHTTP slot is enabled, so non-XHTTP use pays no memory for it.
+  Each slot card shows a sing-box/xray badge.
 - The app itself is a small Go program: it parses your inputs, generates the
   sing-box config, supervises the core (auto-restart on crash), and serves a
   tiny local web UI on `127.0.0.1:19001` that opens in your default browser.
   No Electron, no WebView2, no installer — unzip and double-click.
 - Measured idle memory (Linux build, 2 active slots): app ~10 MB RSS +
   sing-box 1.12 core ~34 MB RSS ≈ **44 MB total**, vs ~100 MB for
-  v2rayN (40.6 MB) + Clash Verge (59.2 MB) combined. Windows numbers will
+  v2rayN (40.6 MB) + Clash Verge (59.2 MB) combined. With an XHTTP slot
+  active, xray-core adds ~31 MB RSS (measured, Linux) for ~75 MB total —
+  still under the two-app baseline. Windows numbers will
   differ somewhat. (sing-box 1.14 idles at ~56 MB, which is why 1.12.22 is
   bundled; swap in a newer `sing-box.exe` any time.)
 
@@ -39,7 +46,9 @@ socks5://127.0.0.1:9005
    - a node share link: `vless://`, `vmess://`, `trojan://`, `ss://`,
      `hysteria2://` (VLESS+REALITY included),
    - a v2ray subscription URL (base64 link list),
-   - a mihomo/Clash YAML subscription URL.
+   - a mihomo/Clash YAML subscription URL,
+   - a local file path or file:// URL (mihomo YAML or v2ray text/base64),
+     e.g. `C:\TDdownload\config.yaml` — re-read on every Apply.
    If a subscription has many nodes, pick one from the dropdown.
 4. Flip the slot on, click **Apply**, then **Check exit IP** to verify.
 5. Point your browser/app at `socks5://127.0.0.1:9001` (etc.). For Brave:
@@ -47,8 +56,10 @@ socks5://127.0.0.1:9005
 
 State (slots, inputs, chosen nodes) lives in `allon.json` next to the exe —
 portable, delete the folder and it's gone. Logs: `allon.log`, `sing-box.log`.
-Closing the browser tab does not stop the proxies; exit via Task Manager
-(`AllOn.exe`) for now — no tray icon yet (pure-Go cross-compile constraint).
+Closing the browser tab does not stop the proxies; use the **Quit All On**
+button in the UI to stop everything (no tray icon yet — pure-Go
+cross-compile constraint). Double-clicking AllOn.exe while it is already
+running just reopens the UI.
 
 DNS: target domains resolve over DNS-over-HTTPS *through each slot's own
 outbound*, so no local DNS leak. Node server domains resolve locally
@@ -56,8 +67,9 @@ outbound*, so no local DNS leak. Node server domains resolve locally
 
 ## Limits
 
-- **XHTTP / SplitHTTP transport is not supported** — that's xray-only;
-  sing-box cannot dial it. Such links are rejected with a clear error.
+- XHTTP/SplitHTTP nodes run through the bundled xray-core (VLESS+XHTTP from
+  share links or mihomo YAML `network: xhttp` + `xhttp-opts`). If `xray.exe`
+  is missing next to AllOn.exe, XHTTP slots show a clear error and don't start.
 - Subscription groups/failover are flattened: one chosen node per slot.
 - Protocols: VLESS, VMess, Trojan, Shadowsocks, Hysteria2. (No TUIC/Naive
   parsing yet.)
@@ -70,8 +82,9 @@ GOOS=windows GOARCH=amd64 go build -ldflags="-H=windowsgui" -o AllOn.exe .
 go test ./...
 ```
 
-Place a `sing-box.exe` (Windows amd64, from
+Place `sing-box.exe` (Windows amd64, from
 [SagerNet/sing-box releases](https://github.com/SagerNet/sing-box/releases))
+and `xray.exe` (from [XTLS/Xray-core releases](https://github.com/XTLS/Xray-core/releases))
 next to `AllOn.exe`.
 
 ## License
@@ -81,3 +94,6 @@ The bundled `sing-box.exe` is **GPLv3** © SagerNet / nekohasekai, distributed
 unmodified as a separate binary alongside this app; its license text ships in
 the release zip as `sing-box-LICENSE.txt`, source at
 https://github.com/SagerNet/sing-box.
+The bundled `xray.exe` is **MPL-2.0** © XTLS, likewise unmodified and
+separate; license ships as `xray-LICENSE.txt`, source at
+https://github.com/XTLS/Xray-core.
