@@ -2,7 +2,7 @@ package main
 
 import (
 	"encoding/base64"
-	"strings"
+	"os"
 	"testing"
 )
 
@@ -71,9 +71,49 @@ func TestParseV2RaySub(t *testing.T) {
 	}
 }
 
-func TestXHTTPRejected(t *testing.T) {
-	link := strings.Replace(sampleVLESS, "type=tcp", "type=xhttp", 1)
-	if _, err := ParseLink(link); err == nil || !strings.Contains(err.Error(), "XHTTP") {
-		t.Fatalf("want XHTTP error, got %v", err)
+func TestXHTTPGoesToXray(t *testing.T) {
+	link := "vless://11111111-2222-3333-4444-555555555555@example.com:443?encryption=none&security=tls&sni=example.com&type=xhttp&path=%2Fsample&host=example.com&mode=auto#Sample-XHTTP"
+	n, err := ParseLink(link)
+	if err != nil { t.Fatal(err) }
+	if n.Core != "xray" { t.Fatalf("want xray core, got %+v", n) }
+	stream := n.Xray["streamSettings"].(map[string]interface{})
+	xh := stream["xhttpSettings"].(map[string]interface{})
+	if stream["network"] != "xhttp" || xh["path"] != "/sample" || xh["mode"] != "auto" {
+		t.Fatalf("bad xhttp settings: %+v", stream)
 	}
 }
+
+const sampleXHTTPYAML = `proxies:
+  - name: Sample XHTTP
+    type: vless
+    server: x.example.com
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    tls: true
+    servername: x.example.com
+    network: xhttp
+    xhttp-opts:
+      path: /sample
+      host: x.example.com
+      mode: stream-one
+`
+
+func TestParseXHTTPYAML(t *testing.T) {
+	nodes, err := parseClashYAML(sampleXHTTPYAML)
+	if err != nil { t.Fatal(err) }
+	if len(nodes) != 1 || nodes[0].Core != "xray" { t.Fatalf("bad: %+v", nodes) }
+}
+
+func TestLocalFileInput(t *testing.T) {
+	f := t.TempDir() + "/cfg.yaml"
+	if err := writeFile(f, sampleXHTTPYAML); err != nil { t.Fatal(err) }
+	for _, in := range []string{f, "file://" + f} {
+		nodes, err := ResolveInput(in)
+		if err != nil || len(nodes) != 1 { t.Fatalf("%s: %v %v", in, nodes, err) }
+	}
+	if _, ok := localFilePath(`C:\TDdownload\danfeng.yaml`); !ok {
+		t.Fatal("windows path not detected")
+	}
+}
+
+func writeFile(p, c string) error { return os.WriteFile(p, []byte(c), 0600) }
