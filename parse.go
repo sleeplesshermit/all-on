@@ -19,9 +19,22 @@ import (
 // Node is one resolved proxy node: display name + sing-box outbound object.
 type Node struct {
 	Name     string                 `json:"name"`
-	Core     string                 `json:"core,omitempty"` // "" or "sing-box"; "xray" for XHTTP
+	Core     string                 `json:"core,omitempty"`   // "" or "sing-box"; "xray" for XHTTP
+	H3Only   bool                   `json:"h3Only,omitempty"` // XHTTP alpn:[h3] only; xray dials h2/TCP
 	Outbound map[string]interface{} `json:"outbound,omitempty"`
 	Xray     map[string]interface{} `json:"xray,omitempty"`
+}
+
+func h3Only(alpn []string) bool {
+	hasH3, hasOther := false, false
+	for _, a := range alpn {
+		if a == "h3" {
+			hasH3 = true
+		} else {
+			hasOther = true
+		}
+	}
+	return hasH3 && !hasOther
 }
 
 // xrayVLESS builds an xray-core outbound for a VLESS+XHTTP node.
@@ -188,7 +201,7 @@ func parseVLESS(u *url.URL) (Node, error) {
 			q.Get("security"), sni, q.Get("fp"), q.Get("pbk"), q.Get("sid"),
 			q.Get("path"), q.Get("host"), q.Get("mode"), alpn,
 			q.Get("allowInsecure") == "1" || q.Get("insecure") == "1")
-		return Node{Name: nameOf(u, "vless "+u.Hostname()), Core: "xray", Xray: x}, nil
+		return Node{Name: nameOf(u, "vless "+u.Hostname()), Core: "xray", Xray: x, H3Only: h3Only(alpn)}, nil
 	}
 	tr, err := transportBlock(q)
 	if err != nil {
@@ -525,7 +538,7 @@ func (p clashProxy) toNode() (Node, error) {
 		if name == "" {
 			name = p.Type + " " + p.Server
 		}
-		return Node{Name: name, Core: "xray", Xray: x}, nil
+		return Node{Name: name, Core: "xray", Xray: x, H3Only: h3Only(p.ALPN)}, nil
 	default:
 		return Node{}, fmt.Errorf("unsupported network %q", p.Network)
 	}
