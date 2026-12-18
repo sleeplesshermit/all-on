@@ -82,6 +82,16 @@ socks5://127.0.0.1:9095
    node, so it never reaches the exit (and with the same port as the
    local port it would loop into the forward itself; v1.5.1 rejects
    loopback destinations outright).
+   **Socket-pileup auto-rotate** (v1.5.2): on Windows, heavy churn can
+   leave a TIME_WAIT pileup against a slot's SOCKS port so forward
+   dials fail with "Only one usage of each socket address" even after
+   retries. After 3 such exhausted dials within a minute, Gatling Guns
+   automatically moves that slot to a free nearby port (e.g.
+   9095→9097), saves it, and reapplies — the slot card shows
+   "port auto-rotated … (socket pileup)". At most 3 rotations per slot
+   per 10 minutes; beyond that it stops and says so on the card.
+   Note: apps pointed at the old SOCKS port need the new one (the
+   forward's local port does not change).
 
 State (slots, inputs, chosen nodes) lives in `gatling.json` next to the exe —
 portable, delete the folder and it's gone. Logs: `gatling.log`.
