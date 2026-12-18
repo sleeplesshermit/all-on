@@ -89,7 +89,11 @@ running just reopens the UI.
 
 DNS: fake-ip mode — SOCKS domain requests are dialed by name through each
 slot's own outbound, so target resolution happens at the exit, not locally.
-Node server domains resolve locally (bootstrap only). SOCKS UDP is enabled.
+Node *server* domains resolve locally via plain DNS (AliDNS/DNSPod,
+`proxy-server-nameserver`) — v1.4.0 resolved them only via Cloudflare/Google
+DoH, which is blocked from mainland China and made every hostname node
+(incl. Argo) test dead while IP-literal nodes stayed alive; fixed in v1.4.1.
+SOCKS UDP is enabled.
 
 ## Limits
 

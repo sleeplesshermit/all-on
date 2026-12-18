@@ -231,3 +231,18 @@ func TestBuildConfigSixSlots(t *testing.T) {
 		}
 	}
 }
+
+func TestDNSConfigProxyServerNameserver(t *testing.T) {
+	dns := dnsConfig([]string{"oracle-tokyo-x86.mykingslanding.com"})
+	psn, _ := dns["proxy-server-nameserver"].([]string)
+	if len(psn) == 0 || psn[0] != "223.5.5.5" {
+		t.Fatalf("proxy-server-nameserver = %v, want plain local DNS first", dns["proxy-server-nameserver"])
+	}
+	f, _ := dns["fake-ip-filter"].([]string)
+	if len(f) != 1 || f[0] != "oracle-tokyo-x86.mykingslanding.com" {
+		t.Fatalf("fake-ip-filter = %v", dns["fake-ip-filter"])
+	}
+	if h := serverHostOf(map[string]interface{}{"server": "140.238.37.69"}); h != "" {
+		t.Fatalf("IP server host = %q, want empty", h)
+	}
+}

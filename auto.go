@@ -70,6 +70,7 @@ func testNodes(nodes []Node) ([]int, []string) {
 	type job struct{ idx, port int }
 	var jobs []job
 	var proxies, listeners []interface{}
+	var serverHosts []string
 	for i, n := range nodes {
 		if i >= maxTestNodes {
 			reasons[i] = "beyond 64-node test cap"
@@ -87,6 +88,9 @@ func testNodes(nodes []Node) ([]int, []string) {
 		}
 		proxy["name"] = name
 		proxies = append(proxies, proxy)
+		if h := serverHostOf(proxy); h != "" {
+			serverHosts = append(serverHosts, h)
+		}
 		listeners = append(listeners, map[string]interface{}{
 			"name": fmt.Sprintf("tin-%d", i), "type": "socks",
 			"listen": "127.0.0.1", "port": p, "udp": true, "proxy": name,
@@ -99,12 +103,7 @@ func testNodes(nodes []Node) ([]int, []string) {
 	cfg := map[string]interface{}{
 		"mixed-port": 0, "allow-lan": false, "mode": "rule",
 		"log-level": "error", "ipv6": true,
-		"dns": map[string]interface{}{
-			"enable": true, "ipv6": true, "enhanced-mode": "fake-ip",
-			"fake-ip-range":      "198.18.0.1/16",
-			"nameserver":         []string{"https://1.1.1.1/dns-query"},
-			"default-nameserver": []string{"223.5.5.5", "1.1.1.1"},
-		},
+		"dns": dnsConfig(serverHosts),
 		"proxies": proxies, "listeners": listeners,
 		"rules": []string{"MATCH,DIRECT"},
 	}

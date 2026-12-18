@@ -190,6 +190,36 @@ func saveState() {
 	os.WriteFile(statePath(), b, 0600)
 }
 
+
+// dnsConfig builds the Concord DNS section. Proxy *server* hostnames must
+// resolve through plain local DNS (AliDNS/DNSPod, same as the system
+// resolver): v1.4.0 resolved them only via Cloudflare/Google DoH, which
+// is blocked from mainland China, so every hostname node (incl. Argo,
+// hostname-only) tested dead while IP-literal nodes stayed alive.
+// Target domains still go fake-ip and resolve at the exit.
+func dnsConfig(serverHosts []string) map[string]interface{} {
+	dns := map[string]interface{}{
+		"enable": true, "ipv6": true, "enhanced-mode": "fake-ip", "fake-ip-range": "198.18.0.1/16",
+		"nameserver":              []string{"https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"},
+		"default-nameserver":      []string{"223.5.5.5", "1.1.1.1"},
+		"proxy-server-nameserver": []string{"223.5.5.5", "119.29.29.29"},
+	}
+	if len(serverHosts) > 0 {
+		dns["fake-ip-filter"] = serverHosts
+	}
+	return dns
+}
+
+// serverHostOf returns the dial hostname of a proxy entry, or "" for
+// IP-literal servers (which need no DNS).
+func serverHostOf(proxy map[string]interface{}) string {
+	s, _ := proxy["server"].(string)
+	if s == "" || net.ParseIP(s) != nil {
+		return ""
+	}
+	return s
+}
+
 // buildConfig renders the Concord (Clash) profile: one proxy entry per
 // enabled slot plus a SOCKS listener pinned to it. Proxy names are made
 // unique per slot. DNS uses fake-ip: SOCKS domain requests are dialed
@@ -197,6 +227,7 @@ func saveState() {
 // the exit, not locally (v1.3 parity: no local DNS leak).
 func buildConfig() (map[string]interface{}, int) {
 	var proxies, listeners []interface{}
+	var serverHosts []string
 	active := 0
 	for i, slot := range state.Slots {
 		if !slot.Enabled || len(slot.Nodes) == 0 {
@@ -218,6 +249,9 @@ func buildConfig() (map[string]interface{}, int) {
 		}
 		proxy["name"] = name
 		proxies = append(proxies, proxy)
+		if h := serverHostOf(proxy); h != "" {
+			serverHosts = append(serverHosts, h)
+		}
 		listeners = append(listeners, map[string]interface{}{
 			"name": fmt.Sprintf("slot-%d", i+1), "type": "socks",
 			"listen": "127.0.0.1", "port": slot.Port, "udp": true, "proxy": name,
@@ -233,11 +267,7 @@ func buildConfig() (map[string]interface{}, int) {
 		"unified-delay":       true,
 		"tcp-concurrent":      true,
 		"external-controller": "",
-		"dns": map[string]interface{}{
-			"enable": true, "ipv6": true, "enhanced-mode": "fake-ip", "fake-ip-range": "198.18.0.1/16",
-			"nameserver":         []string{"https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"},
-			"default-nameserver": []string{"223.5.5.5", "1.1.1.1"},
-		},
+		"dns": dnsConfig(serverHosts),
 		"proxies":   proxies,
 		"listeners": listeners,
 		"rules":     []string{"MATCH,DIRECT"},
@@ -689,7 +719,7 @@ func main() {
 	}
 	log.SetFlags(0)
 	log.SetOutput(logWriter{prefix: "[app] "})
-	appendLog("Gatling Guns v1.4.0 starting, dir=" + dir)
+	appendLog("Gatling Guns v1.4.1 starting, dir=" + dir)
 	loadState()
 	mu.Lock()
 	applyLocked() // last auto pick serves immediately; test in background
