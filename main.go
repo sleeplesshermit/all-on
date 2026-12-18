@@ -32,6 +32,7 @@ var uiHTML []byte
 //go:embed favicon.png
 var faviconPNG []byte
 
+const version = "v1.5.2"
 const numSlots = 6
 const defaultBasePort = 9090
 
@@ -540,6 +541,7 @@ type slotView struct {
 	Forward      ForwardConfig `json:"forward"`
 	ForwardError string        `json:"forwardError,omitempty"`
 	ForwardOn    bool          `json:"forwardOn"`
+	PortNote     string        `json:"portNote,omitempty"`
 }
 
 func views() []slotView {
@@ -548,7 +550,7 @@ func views() []slotView {
 		v := slotView{Index: i, Input: s.Input, Port: s.Port, Enabled: s.Enabled,
 			NodeIndex: s.NodeIndex, Error: s.Error, NodeNames: []string{},
 			Auto: s.Auto, Latencies: s.Latencies, Statuses: s.Statuses, Testing: slotTesting[i],
-			Forward: s.Forward, ForwardError: forwardErrs[i], ForwardOn: forwards[i] != nil}
+			Forward: s.Forward, ForwardError: forwardErrs[i], ForwardOn: forwards[i] != nil, PortNote: slotPortNote(i)}
 		if s.LastTest > 0 {
 			v.LastTest = time.Unix(s.LastTest, 0).Format("15:04:05")
 		}
@@ -569,7 +571,7 @@ func writeJSON(w http.ResponseWriter, v interface{}) {
 func handleState(w http.ResponseWriter, r *http.Request) {
 	mu.Lock()
 	defer mu.Unlock()
-	writeJSON(w, map[string]interface{}{"slots": views()})
+	writeJSON(w, map[string]interface{}{"slots": views(), "version": version})
 }
 
 func handleSlot(w http.ResponseWriter, r *http.Request) {
@@ -632,7 +634,7 @@ func handleSlot(w http.ResponseWriter, r *http.Request) {
 	applyLocked()
 	idx := req.Index
 	auto := slot.Auto && slot.Enabled && len(slot.Nodes) > 1
-	writeJSON(w, map[string]interface{}{"slots": views()})
+	writeJSON(w, map[string]interface{}{"slots": views(), "version": version})
 	mu.Unlock()
 	if auto {
 		go testSlotAuto(idx, "apply")
@@ -730,7 +732,7 @@ func main() {
 	}
 	log.SetFlags(0)
 	log.SetOutput(logWriter{prefix: "[app] "})
-	appendLog("Gatling Guns v1.5.1 starting, dir=" + dir)
+	appendLog("Gatling Guns " + version + " starting, dir=" + dir)
 	loadState()
 	mu.Lock()
 	applyLocked() // last auto pick serves immediately; test in background
