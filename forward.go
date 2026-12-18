@@ -222,7 +222,7 @@ func (f *forwarder) stop() {
 
 // startForwarder binds 127.0.0.1:cfg.LocalPort and relays through
 // socksPort to cfg.Dest. Bind errors are returned, not fatal.
-func startForwarder(cfg ForwardConfig, socksPort int) (*forwarder, error) {
+func startForwarder(slotIdx int, cfg ForwardConfig, socksPort int) (*forwarder, error) {
 	host, port, err := parseDest(cfg.Dest)
 	if err != nil {
 		return nil, err
@@ -253,7 +253,7 @@ func startForwarder(cfg ForwardConfig, socksPort int) (*forwarder, error) {
 				defer f.wg.Done()
 				defer func() { <-f.sem }()
 				defer f.untrack(client)
-				relayForward(client, socksPort, host, port)
+				relayForward(slotIdx, client, socksPort, host, port)
 			}()
 		}
 	}()
@@ -266,9 +266,10 @@ func forwardKey(cfg ForwardConfig, socksPort int) string {
 
 // relayForward dials the destination via SOCKS and copies both ways,
 // propagating half-close so range-request style traffic ends cleanly.
-func relayForward(client net.Conn, socksPort int, host string, port int) {
+func relayForward(slotIdx int, client net.Conn, socksPort int, host string, port int) {
 	defer client.Close()
 	upstream, err := socksDial(socksPort, host, port, 30*time.Second)
+	noteForwardDialResult(slotIdx, socksPort, err)
 	if err != nil {
 		appendLog(fmt.Sprintf("forward dial %s:%d via socks %d FAILED: %v", host, port, socksPort, err))
 		return
@@ -340,7 +341,7 @@ func syncForwardsLocked() {
 			}
 			continue
 		}
-		f, err := startForwarder(slot.Forward, slot.Port)
+		f, err := startForwarder(i, slot.Forward, slot.Port)
 		if err != nil {
 			forwardErrs[i] = err.Error()
 			appendLog(fmt.Sprintf("slot %d forward FAILED: %v", i+1, err))
