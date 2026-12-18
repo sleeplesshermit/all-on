@@ -19,24 +19,25 @@ socks5://127.0.0.1:9095
 
 ## How it works
 
-- Dual core (v1.1): one [sing-box](https://github.com/SagerNet/sing-box)
-  process owns all six SOCKS ports (default 9090-9095). Slots whose node uses
-  XHTTP/SplitHTTP transport are handed to a bundled
-  [xray-core](https://github.com/XTLS/Xray-core) process (sing-box outbound =
-  SOCKS to a local xray inbound on 127.0.0.1:19011+slot). xray only starts
-  when an XHTTP slot is enabled, so non-XHTTP use pays no memory for it.
-  Each slot card shows a sing-box/xray badge.
-- The app itself is a small Go program: it parses your inputs, generates the
-  sing-box config, supervises the core (auto-restart on crash), and serves a
-  tiny local web UI on `127.0.0.1:19001` that opens in your default browser.
-  No Electron, no WebView2, no installer — unzip and double-click.
-- Measured idle memory (Linux build, 2 active slots): app ~10 MB RSS +
-  sing-box 1.12 core ~34 MB RSS ≈ **44 MB total**, vs ~100 MB for
-  v2rayN (40.6 MB) + Clash Verge (59.2 MB) combined. With an XHTTP slot
-  active, xray-core adds ~31 MB RSS (measured, Linux) for ~75 MB total —
-  still under the two-app baseline. Windows numbers will
-  differ somewhat. (sing-box 1.14 idles at ~56 MB, which is why 1.12.22 is
-  bundled; swap in a newer `sing-box.exe` any time.)
+- Single core (v1.4): one [Concord](https://github.com/concord-net/concord)
+  (Rust) process owns all six SOCKS ports (default 9090-9095), one pinned
+  SOCKS listener per slot. This replaces the v1.1-v1.3 sing-box + xray
+  dual core: XHTTP — including `alpn: [h3]`-only nodes that xray (HTTP/2
+  over TCP) could not dial — now works natively over QUIC, and mihomo YAML
+  proxy entries pass through to the core unchanged. Each slot card shows a
+  `concord` badge.
+- The app itself is a small Go program: it parses your inputs, generates
+  the Concord (Clash) profile `concord.yaml`, supervises the core
+  (auto-restart on crash), and serves a tiny local web UI on
+  `127.0.0.1:19001` that opens in your default browser. No Electron, no
+  WebView2, no installer — unzip and double-click.
+- Measured memory (Linux ARM build, 4 active slots, after probes): app
+  ~8-12 MB RSS + Concord ~19-23 MB RSS ≈ **~30 MB total** on that
+  platform; on Windows v1.3 measured 21.7 MB (app 9.6 + sing-box 12.1),
+  and v1.4 is projected similar or slightly less with one core process
+  instead of two — vs ~100 MB for v2rayN (40.6 MB) + Clash Verge
+  (59.2 MB) combined. Concord is young (v0.1.0); the v1.3 sing-box build
+  remains the fallback if a node misbehaves.
 
 ## Use
 
@@ -59,10 +60,10 @@ socks5://127.0.0.1:9095
      as Check exit IP, up to 4 in parallel, 12s per node), keeps the fastest alive node on the port, re-tests every
      5 minutes and after a failed exit check, and fails over automatically
      when the current pick dies. Dropdown shows per-node latency / dead /
-     h3-only skip; ★ marks the current auto pick; **Test now** forces a
-     round. Picking a node manually turns Auto off. XHTTP nodes whose config
-     is `alpn: [h3]`-only and which xray (HTTP/2 over TCP) cannot dial are
-     marked "h3-only skip" and never auto-picked. If every node fails a
+     dead; ★ marks the current auto pick; **Test now** forces a
+     round. Picking a node manually turns Auto off. XHTTP `alpn: [h3]`
+     nodes are tested and auto-picked like any other node (v1.4). If
+     every node fails a
      round, the current pick keeps serving and a warning is logged
      (per-node failure reasons are in `gatling.log`).
 4. Flip the slot on, click **Apply**, then **Check exit IP** to verify.
@@ -71,6 +72,11 @@ socks5://127.0.0.1:9095
 
 State (slots, inputs, chosen nodes) lives in `gatling.json` next to the exe —
 portable, delete the folder and it's gone. Logs: `gatling.log`.
+Upgrading from v1.3: **Quit** the old app, drop the new `GatlingGuns.exe`
+and `concord.exe` into the same folder, run it, then delete `sing-box.exe`
+and `xray.exe` (and stale `singbox.json`/`xray.json`). Your `gatling.json`
+is read as-is; stored v1.3 nodes are converted to the new core's format
+automatically, slots/ports/Auto picks preserved.
 Upgrading from All On (v1.2.x): quit the old app, drop `GatlingGuns.exe` in
 the same folder and run it — your `allon.json` is read automatically (left
 untouched; new saves go to `gatling.json`), all five existing slots keep
@@ -81,18 +87,18 @@ button in the UI to stop everything (no tray icon yet — pure-Go
 cross-compile constraint). Double-clicking GatlingGuns.exe while it is already
 running just reopens the UI.
 
-DNS: target domains resolve over DNS-over-HTTPS *through each slot's own
-outbound*, so no local DNS leak. Node server domains resolve locally
-(bootstrap only). SOCKS UDP is enabled.
+DNS: fake-ip mode — SOCKS domain requests are dialed by name through each
+slot's own outbound, so target resolution happens at the exit, not locally.
+Node server domains resolve locally (bootstrap only). SOCKS UDP is enabled.
 
 ## Limits
 
-- XHTTP/SplitHTTP nodes run through the bundled xray-core (VLESS+XHTTP from
-  share links or mihomo YAML `network: xhttp` + `xhttp-opts`). If `xray.exe`
-  is missing next to GatlingGuns.exe, XHTTP slots show a clear error and don't start.
 - Subscription groups/rules are flattened: one node per slot at a time (Auto provides url-test-style failover across the slot's nodes).
-- Protocols: VLESS, VMess, Trojan, Shadowsocks, Hysteria2. (No TUIC/Naive
-  parsing yet.)
+- Share-link parsing covers VLESS, VMess, Trojan, Shadowsocks, Hysteria2.
+  Mihomo YAML entries pass through untouched, so YAML-only protocols the
+  core supports (TUIC, AnyTLS, WireGuard, ...) also work from YAML inputs.
+- If `concord.exe` is missing next to `GatlingGuns.exe`, slots show a
+  clear error and don't start.
 
 ## Build
 
@@ -102,18 +108,14 @@ GOOS=windows GOARCH=amd64 go build -ldflags="-H=windowsgui" -o GatlingGuns.exe .
 go test ./...
 ```
 
-Place `sing-box.exe` (Windows amd64, from
-[SagerNet/sing-box releases](https://github.com/SagerNet/sing-box/releases))
-and `xray.exe` (from [XTLS/Xray-core releases](https://github.com/XTLS/Xray-core/releases))
-next to `GatlingGuns.exe`.
+Place `concord.exe` (Windows x86_64, from
+[concord-net/concord releases](https://github.com/concord-net/concord/releases),
+verify against its `SHA256SUMS`) next to `GatlingGuns.exe`.
 
 ## License
 
 Gatling Guns source: MIT (see `LICENSE`).
-The bundled `sing-box.exe` is **GPLv3** © SagerNet / nekohasekai, distributed
-unmodified as a separate binary alongside this app; its license text ships in
-the release zip as `sing-box-LICENSE.txt`, source at
-https://github.com/SagerNet/sing-box.
-The bundled `xray.exe` is **MPL-2.0** © XTLS, likewise unmodified and
-separate; license ships as `xray-LICENSE.txt`, source at
-https://github.com/XTLS/Xray-core.
+The bundled `concord.exe` is **GPL-3.0-or-later** © the Concord project,
+distributed unmodified as a separate binary alongside this app; its
+license text ships in the release zip as `concord-LICENSE.txt`, source at
+https://github.com/concord-net/concord.

@@ -1,9 +1,10 @@
 package main
 
 // Auto-select (url-test style): periodically test every node in a slot
-// through a temporary core instance (one SOCKS inbound per node, real
-// HTTP echo to an IP-literal endpoint), keep the fastest alive node on
-// the slot port, fail over when the current pick dies.
+// through ONE temporary Concord instance (one pinned SOCKS listener per
+// candidate node, real HTTP echo to an IP-literal endpoint — same path
+// as Check-exit-IP, so XHTTP/h3 nodes are judged exactly as served),
+// keep the fastest alive node on the slot port, fail over on death.
 
 import (
 	"encoding/json"
@@ -15,6 +16,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 var slotTesting [numSlots]bool
@@ -55,103 +58,71 @@ func freePort() int {
 	return l.Addr().(*net.TCPAddr).Port
 }
 
-// testNodes runs temp sing-box/xray instances covering nodes and returns
-// latency ms per node (-1 dead, -2 h3-only skip after failed xray dial)
-// plus the verbatim failure reason per dead node.
+// testNodes runs one temp Concord instance covering nodes (pinned
+// SOCKS listener per candidate) and returns latency ms per node
+// (-1 dead) plus the verbatim failure reason per dead node.
 func testNodes(nodes []Node) ([]int, []string) {
 	lat := make([]int, len(nodes))
 	reasons := make([]string, len(nodes))
-	ports := make([]int, len(nodes))
 	for i := range lat {
 		lat[i] = -1
 	}
 	type job struct{ idx, port int }
 	var jobs []job
-	var cmds []*exec.Cmd
-	var tmpFiles []string
+	var proxies, listeners []interface{}
+	for i, n := range nodes {
+		if i >= maxTestNodes {
+			reasons[i] = "beyond 64-node test cap"
+			continue
+		}
+		if len(n.Proxy) == 0 {
+			reasons[i] = "node has no usable proxy entry"
+			continue
+		}
+		p := freePort()
+		name := fmt.Sprintf("test-%d-%s", i, n.Name)
+		proxy := map[string]interface{}{}
+		for k, v := range n.Proxy {
+			proxy[k] = v
+		}
+		proxy["name"] = name
+		proxies = append(proxies, proxy)
+		listeners = append(listeners, map[string]interface{}{
+			"name": fmt.Sprintf("tin-%d", i), "type": "socks",
+			"listen": "127.0.0.1", "port": p, "udp": true, "proxy": name,
+		})
+		jobs = append(jobs, job{i, p})
+	}
+	if len(jobs) == 0 {
+		return lat, reasons
+	}
+	cfg := map[string]interface{}{
+		"mixed-port": 0, "allow-lan": false, "mode": "rule",
+		"log-level": "error", "ipv6": true,
+		"dns": map[string]interface{}{
+			"enable": true, "ipv6": true, "enhanced-mode": "fake-ip",
+			"fake-ip-range":      "198.18.0.1/16",
+			"nameserver":         []string{"https://1.1.1.1/dns-query"},
+			"default-nameserver": []string{"223.5.5.5", "1.1.1.1"},
+		},
+		"proxies": proxies, "listeners": listeners,
+		"rules": []string{"MATCH,DIRECT"},
+	}
+	cmd, tmpFile := startTemp(corePath(), cfg, "test-concord")
+	if cmd == nil {
+		for _, j := range jobs {
+			reasons[j.idx] = "temp concord failed to start (concord.exe present? see [test-concord] log lines)"
+		}
+		return lat, reasons
+	}
 	defer func() {
-		for _, c := range cmds {
-			if c.Process != nil {
-				c.Process.Kill()
-				c.Wait()
-			}
+		if cmd.Process != nil {
+			cmd.Process.Kill()
+			cmd.Wait()
 		}
-		for _, f := range tmpFiles {
-			os.Remove(f)
-		}
+		os.Remove(tmpFile)
 	}()
-
-	// sing-box temp instance
-	var inb, outb, rules []interface{}
-	for i, n := range nodes {
-		if n.Core == "xray" || i >= maxTestNodes {
-			continue
-		}
-		p := freePort()
-		ports[i] = p
-		inTag := fmt.Sprintf("tin-%d", i)
-		outTag := fmt.Sprintf("tout-%d", i)
-		inb = append(inb, map[string]interface{}{"type": "socks", "tag": inTag, "listen": "127.0.0.1", "listen_port": p})
-		out := map[string]interface{}{}
-		for k, v := range n.Outbound {
-			out[k] = v
-		}
-		out["tag"] = outTag
-		outb = append(outb, out)
-		rules = append(rules, map[string]interface{}{"inbound": []string{inTag}, "outbound": outTag})
-		jobs = append(jobs, job{i, p})
-	}
-	if len(jobs) > 0 {
-		outb = append(outb, map[string]interface{}{"type": "direct", "tag": "direct"})
-		cfg := map[string]interface{}{
-			"log":       map[string]interface{}{"level": "error"},
-			"dns":       map[string]interface{}{"servers": []interface{}{map[string]interface{}{"type": "local", "tag": "dns-local"}}, "final": "dns-local"},
-			"inbounds":  inb,
-			"outbounds": outb,
-			"route":     map[string]interface{}{"rules": rules, "final": "direct", "default_domain_resolver": "dns-local"},
-		}
-		if c, f := startTemp(corePath(), []string{"run", "-c"}, cfg, "test-singbox"); c != nil {
-			cmds = append(cmds, c)
-			tmpFiles = append(tmpFiles, f)
-		}
-	}
-	// xray temp instance for XHTTP nodes
-	var xIn, xOut, xRules []interface{}
-	xJobs := 0
-	for i, n := range nodes {
-		if n.Core != "xray" || i >= maxTestNodes {
-			continue
-		}
-		p := freePort()
-		ports[i] = p
-		inTag := fmt.Sprintf("tin-%d", i)
-		outTag := fmt.Sprintf("tout-%d", i)
-		xo := map[string]interface{}{}
-		for k, v := range n.Xray {
-			xo[k] = v
-		}
-		xo["tag"] = outTag
-		xOut = append(xOut, xo)
-		xIn = append(xIn, map[string]interface{}{"tag": inTag, "listen": "127.0.0.1", "port": p,
-			"protocol": "socks", "settings": map[string]interface{}{"udp": false}})
-		xRules = append(xRules, map[string]interface{}{"type": "field", "inboundTag": []string{inTag}, "outboundTag": outTag})
-		jobs = append(jobs, job{i, p})
-		xJobs++
-	}
-	if xJobs > 0 && xrayAvailable() {
-		cfg := map[string]interface{}{
-			"log":       map[string]interface{}{"loglevel": "error"},
-			"inbounds":  xIn,
-			"outbounds": xOut,
-			"routing":   map[string]interface{}{"domainStrategy": "AsIs", "rules": xRules},
-		}
-		if c, f := startTemp(xrayPath(), []string{"run", "-c"}, cfg, "test-xray"); c != nil {
-			cmds = append(cmds, c)
-			tmpFiles = append(tmpFiles, f)
-		}
-	}
-	// wait for temp inbounds
-	deadline := time.Now().Add(6 * time.Second)
+	deadline := time.Now().Add(8 * time.Second)
 	for _, j := range jobs {
 		up := false
 		for time.Now().Before(deadline) {
@@ -164,7 +135,7 @@ func testNodes(nodes []Node) ([]int, []string) {
 			time.Sleep(100 * time.Millisecond)
 		}
 		if !up {
-			reasons[j.idx] = fmt.Sprintf("temp test inbound 127.0.0.1:%d never listened (temp core failed to start? see [test-singbox]/[test-xray] log lines)", j.port)
+			reasons[j.idx] = fmt.Sprintf("temp test listener 127.0.0.1:%d never listened (temp core failed? see [test-concord] log lines)", j.port)
 			appendLog(fmt.Sprintf("auto-test node %q: %s", nodes[j.idx].Name, reasons[j.idx]))
 		}
 	}
@@ -177,18 +148,14 @@ func testNodes(nodes []Node) ([]int, []string) {
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			if reasons[j.idx] != "" {
-				return // temp inbound never came up; already logged
+				return
 			}
-			// Same echo endpoints + fallbacks as Check-exit-IP.
 			_, ms, err := probeEcho(j.port, testTimeout)
 			if err == nil {
 				lat[j.idx] = int(ms)
 			} else {
 				reasons[j.idx] = err.Error()
 				appendLog(fmt.Sprintf("auto-test node %q dead: %v", nodes[j.idx].Name, err))
-				if nodes[j.idx].H3Only {
-					lat[j.idx] = -2 // xray h2/TCP dial failed on h3-only node
-				}
 			}
 		}(j)
 	}
@@ -196,13 +163,17 @@ func testNodes(nodes []Node) ([]int, []string) {
 	return lat, reasons
 }
 
-func startTemp(bin string, args []string, cfg map[string]interface{}, name string) (*exec.Cmd, string) {
-	b, _ := json.Marshal(cfg)
-	f := filepath.Join(dir, fmt.Sprintf(".%s-%d.json", name, time.Now().UnixNano()))
+func startTemp(bin string, cfg map[string]interface{}, name string) (*exec.Cmd, string) {
+	b, err := yaml.Marshal(cfg)
+	if err != nil {
+		appendLog(fmt.Sprintf("auto-test: config marshal FAILED: %v", err))
+		return nil, ""
+	}
+	f := filepath.Join(dir, fmt.Sprintf(".%s-%d.yaml", name, time.Now().UnixNano()))
 	if err := os.WriteFile(f, b, 0600); err != nil {
 		return nil, ""
 	}
-	cmd := exec.Command(bin, append(args, f)...)
+	cmd := exec.Command(bin, "run", "-c", f, "-d", coreHome())
 	cmd.Dir = dir
 	hideWindow(cmd)
 	cmd.Stdout = logWriter{prefix: "[" + name + "] "}
@@ -263,8 +234,6 @@ func testSlotAuto(idx int, why string) {
 		case ms >= 0:
 			slot.Statuses[i] = fmt.Sprintf("%dms", ms)
 			alive++
-		case ms == -2:
-			slot.Statuses[i] = "h3-only skip"
 		default:
 			slot.Statuses[i] = "dead"
 		}

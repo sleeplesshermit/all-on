@@ -1,5 +1,5 @@
 // Gatling Guns — six local SOCKS5 ports, each bound to its own proxy node.
-// One sing-box core process serves all slots. See README.md.
+// One Concord (Rust) core process serves all slots. See README.md.
 package main
 
 import (
@@ -22,6 +22,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 //go:embed ui.html
@@ -41,7 +43,7 @@ type Slot struct {
 	Nodes     []Node   `json:"nodes,omitempty"`
 	Error     string   `json:"error,omitempty"`
 	Auto      bool     `json:"auto,omitempty"`
-	Latencies []int    `json:"latencies,omitempty"` // ms; -1 dead, -2 h3-only skip
+	Latencies []int    `json:"latencies,omitempty"` // ms; -1 dead
 	Statuses  []string `json:"statuses,omitempty"`
 	LastTest  int64    `json:"lastTest,omitempty"` // unix seconds
 }
@@ -56,8 +58,6 @@ var (
 	mu       sync.Mutex
 	coreCmd  *exec.Cmd
 	coreStop chan struct{}
-	xrayCmd  *exec.Cmd
-	xrayStop chan struct{}
 	uiPort   = 19001
 )
 
@@ -115,21 +115,9 @@ func getenvAny(names ...string) string {
 	}
 	return ""
 }
-func configPath() string     { return filepath.Join(dir, "singbox.json") }
-func xrayConfigPath() string { return filepath.Join(dir, "xray.json") }
-func xrayPath() string {
-	name := "xray"
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
-	if p := getenvAny("GATLING_XRAY", "ALLON_XRAY"); p != "" {
-		return p
-	}
-	return filepath.Join(dir, name)
-}
-func xrayAvailable() bool { _, err := os.Stat(xrayPath()); return err == nil }
+func configPath() string { return filepath.Join(dir, "concord.yaml") }
 func corePath() string {
-	name := "sing-box"
+	name := "concord"
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
@@ -137,6 +125,15 @@ func corePath() string {
 		return p
 	}
 	return filepath.Join(dir, name)
+}
+func coreAvailable() bool { _, err := os.Stat(corePath()); return err == nil }
+
+// coreHome is Concord's home dir (geodata/cache), kept in a subfolder
+// so the core does not scatter files next to the exe.
+func coreHome() string {
+	h := filepath.Join(dir, "concord-home")
+	os.MkdirAll(h, 0700)
+	return h
 }
 
 func loadState() {
@@ -161,6 +158,18 @@ func loadState() {
 				}
 			}
 			for i := range state.Slots {
+				kept := state.Slots[i].Nodes[:0]
+				for j := range state.Slots[i].Nodes {
+					if state.Slots[i].Nodes[j].ensureProxy() {
+						kept = append(kept, state.Slots[i].Nodes[j])
+					}
+				}
+				state.Slots[i].Nodes = kept
+				if state.Slots[i].NodeIndex >= len(kept) {
+					state.Slots[i].NodeIndex = 0
+				}
+			}
+			for i := range state.Slots {
 				if state.Slots[i].Port == 0 {
 					// first free port >= 9090 (avoids clashing with
 					// migrated custom ports, e.g. an existing 9095)
@@ -181,13 +190,14 @@ func saveState() {
 	os.WriteFile(statePath(), b, 0600)
 }
 
-// buildConfig renders sing-box (front, owns the slot ports) + xray configs.
-// XHTTP slots: sing-box outbound is SOCKS to a local xray inbound
-// (127.0.0.1:19011+slot); xray only runs when such a slot is enabled.
-func buildConfig() (map[string]interface{}, map[string]interface{}, int, int) {
-	var inbounds, outbounds, rules, dnsServers, dnsRules []interface{}
-	var xIn, xOut, xRules []interface{}
-	active, xActive := 0, 0
+// buildConfig renders the Concord (Clash) profile: one proxy entry per
+// enabled slot plus a SOCKS listener pinned to it. Proxy names are made
+// unique per slot. DNS uses fake-ip: SOCKS domain requests are dialed
+// by name through the slot outbound, so target resolution happens at
+// the exit, not locally (v1.3 parity: no local DNS leak).
+func buildConfig() (map[string]interface{}, int) {
+	var proxies, listeners []interface{}
+	active := 0
 	for i, slot := range state.Slots {
 		if !slot.Enabled || len(slot.Nodes) == 0 {
 			continue
@@ -196,101 +206,71 @@ func buildConfig() (map[string]interface{}, map[string]interface{}, int, int) {
 		if idx < 0 || idx >= len(slot.Nodes) {
 			idx = 0
 		}
-		inTag := fmt.Sprintf("in-%d", i)
-		outTag := fmt.Sprintf("out-%d", i)
-		dnsTag := fmt.Sprintf("dns-%d", i)
-		inbounds = append(inbounds, map[string]interface{}{
-			"type": "socks", "tag": inTag, "listen": "127.0.0.1", "listen_port": slot.Port,
-		})
 		node := slot.Nodes[idx]
-		out := map[string]interface{}{}
-		if node.Core == "xray" {
-			if !xrayAvailable() {
-				state.Slots[i].Error = "xray.exe missing next to GatlingGuns.exe — XHTTP slot cannot start"
-				continue
-			}
-			xPort := 19011 + i
-			out = map[string]interface{}{"type": "socks", "server": "127.0.0.1",
-				"server_port": xPort, "version": "5"}
-			xo := map[string]interface{}{}
-			for k, v := range node.Xray {
-				xo[k] = v
-			}
-			xo["tag"] = outTag
-			xOut = append(xOut, xo)
-			xIn = append(xIn, map[string]interface{}{
-				"tag": inTag, "listen": "127.0.0.1", "port": xPort, "protocol": "socks",
-				"settings": map[string]interface{}{"udp": true},
-				"sniffing": map[string]interface{}{"enabled": true, "destOverride": []string{"http", "tls"}, "routeOnly": true},
-			})
-			xRules = append(xRules, map[string]interface{}{
-				"type": "field", "inboundTag": []string{inTag}, "outboundTag": outTag})
-			xActive++
-		} else {
-			for k, v := range node.Outbound {
-				out[k] = v
-			}
+		if len(node.Proxy) == 0 {
+			state.Slots[i].Error = "node has no usable proxy entry — re-apply the slot input"
+			continue
 		}
-		out["tag"] = outTag
-		outbounds = append(outbounds, out)
-		rules = append(rules, map[string]interface{}{"inbound": []string{inTag}, "outbound": outTag})
-		// Remote DNS resolved through this slot's own outbound: no local leak.
-		dnsServer := map[string]interface{}{"type": "https", "tag": dnsTag, "server": "1.1.1.1"}
-		if out["type"] != "direct" {
-			dnsServer["detour"] = outTag
+		name := fmt.Sprintf("slot%d-%s", i+1, node.Name)
+		proxy := map[string]interface{}{}
+		for k, v := range node.Proxy {
+			proxy[k] = v
 		}
-		dnsServers = append(dnsServers, dnsServer)
-		dnsRules = append(dnsRules, map[string]interface{}{"inbound": []string{inTag}, "server": dnsTag})
+		proxy["name"] = name
+		proxies = append(proxies, proxy)
+		listeners = append(listeners, map[string]interface{}{
+			"name": fmt.Sprintf("slot-%d", i+1), "type": "socks",
+			"listen": "127.0.0.1", "port": slot.Port, "udp": true, "proxy": name,
+		})
 		active++
 	}
-	outbounds = append(outbounds, map[string]interface{}{"type": "direct", "tag": "direct"})
-	// Bootstrap resolver for node server domains only; target domains use
-	// the per-slot remote DNS above.
-	dnsServers = append(dnsServers, map[string]interface{}{"type": "local", "tag": "dns-local"})
 	cfg := map[string]interface{}{
-		"log":       map[string]interface{}{"level": "info", "timestamp": true},
-		"dns":       map[string]interface{}{"servers": dnsServers, "rules": dnsRules, "final": firstDNSTag(dnsServers)},
-		"inbounds":  inbounds,
-		"outbounds": outbounds,
-		"route":     map[string]interface{}{"rules": rules, "final": "direct", "default_domain_resolver": "dns-local"},
+		"mixed-port":          0,
+		"allow-lan":           false,
+		"mode":                "rule",
+		"log-level":           "info",
+		"ipv6":                true,
+		"unified-delay":       true,
+		"tcp-concurrent":      true,
+		"external-controller": "",
+		"dns": map[string]interface{}{
+			"enable": true, "ipv6": true, "enhanced-mode": "fake-ip", "fake-ip-range": "198.18.0.1/16",
+			"nameserver":         []string{"https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"},
+			"default-nameserver": []string{"223.5.5.5", "1.1.1.1"},
+		},
+		"proxies":   proxies,
+		"listeners": listeners,
+		"rules":     []string{"MATCH,DIRECT"},
 	}
-	xcfg := map[string]interface{}{
-		"log":       map[string]interface{}{"loglevel": "info"},
-		"inbounds":  xIn,
-		"outbounds": xOut,
-		"routing":   map[string]interface{}{"domainStrategy": "AsIs", "rules": xRules},
-	}
-	return cfg, xcfg, active, xActive
+	return cfg, active
 }
 
-func firstDNSTag(servers []interface{}) string {
-	if len(servers) == 0 {
-		return "local"
-	}
-	return servers[0].(map[string]interface{})["tag"].(string)
-}
-
-// applyLocked (re)starts sing-box to match current state. Caller holds mu.
+// applyLocked (re)starts Concord to match current state. Caller holds mu.
 func applyLocked() {
 	stopCoreLocked()
-	cfg, xcfg, active, xActive := buildConfig()
-	appendLog(fmt.Sprintf("apply: %d active slot(s), %d xray/XHTTP", active, xActive))
-	b, _ := json.MarshalIndent(cfg, "", "  ")
-	os.WriteFile(configPath(), b, 0600)
-	xb, _ := json.MarshalIndent(xcfg, "", "  ")
-	os.WriteFile(xrayConfigPath(), xb, 0600)
+	cfg, active := buildConfig()
+	appendLog(fmt.Sprintf("apply: %d active slot(s), core=concord", active))
+	if b, err := yaml.Marshal(cfg); err == nil {
+		os.WriteFile(configPath(), b, 0600)
+	} else {
+		appendLog(fmt.Sprintf("config marshal FAILED: %v", err))
+	}
 	if active == 0 {
-		appendLog("no active slots; cores stopped")
+		appendLog("no active slots; core stopped")
 		return
 	}
-	if xActive > 0 {
-		xstop := make(chan struct{})
-		xrayStop = xstop
-		go supervise("xray", xrayPath(), []string{"run", "-c", xrayConfigPath()}, "xray.log", xstop, &xrayCmd)
+	if !coreAvailable() {
+		appendLog("concord core missing next to GatlingGuns.exe — slots cannot start")
+		for i := range state.Slots {
+			if state.Slots[i].Enabled {
+				state.Slots[i].Error = "concord.exe missing next to GatlingGuns.exe"
+			}
+		}
+		return
 	}
 	stop := make(chan struct{})
 	coreStop = stop
-	go supervise("sing-box", corePath(), []string{"run", "-c", configPath()}, "sing-box.log", stop, &coreCmd)
+	go supervise("concord", corePath(), []string{"run", "-c", configPath(), "-d", coreHome()}, "concord.log", stop, &coreCmd)
 }
 
 func stopCoreLocked() {
@@ -301,14 +281,6 @@ func stopCoreLocked() {
 	if coreCmd != nil && coreCmd.Process != nil {
 		coreCmd.Process.Kill()
 		coreCmd = nil
-	}
-	if xrayStop != nil {
-		close(xrayStop)
-		xrayStop = nil
-	}
-	if xrayCmd != nil && xrayCmd.Process != nil {
-		xrayCmd.Process.Kill()
-		xrayCmd = nil
 	}
 }
 
@@ -546,16 +518,7 @@ func views() []slotView {
 		for _, n := range s.Nodes {
 			v.NodeNames = append(v.NodeNames, n.Name)
 		}
-		v.Core = "sing-box"
-		if len(s.Nodes) > 0 {
-			idx := s.NodeIndex
-			if idx < 0 || idx >= len(s.Nodes) {
-				idx = 0
-			}
-			if s.Nodes[idx].Core == "xray" {
-				v.Core = "xray"
-			}
-		}
+		v.Core = "concord"
 		out = append(out, v)
 	}
 	return out
@@ -623,12 +586,7 @@ func handleSlot(w http.ResponseWriter, r *http.Request) {
 	if resolveErr != nil {
 		appendLog(fmt.Sprintf("slot %d resolve FAILED: %v", req.Index+1, resolveErr))
 	} else if len(nodes) > 0 {
-		appendLog(fmt.Sprintf("slot %d resolved %d node(s), selected #%d core=%s enabled=%v port=%d", req.Index+1, len(nodes), slot.NodeIndex, func() string {
-			if nodes[slot.NodeIndex].Core == "xray" {
-				return "xray"
-			}
-			return "sing-box"
-		}(), slot.Enabled, slot.Port))
+		appendLog(fmt.Sprintf("slot %d resolved %d node(s), selected #%d core=concord enabled=%v port=%d", req.Index+1, len(nodes), slot.NodeIndex, slot.Enabled, slot.Port))
 	}
 	saveState()
 	applyLocked()
@@ -731,7 +689,7 @@ func main() {
 	}
 	log.SetFlags(0)
 	log.SetOutput(logWriter{prefix: "[app] "})
-	appendLog("Gatling Guns v1.3.0 starting, dir=" + dir)
+	appendLog("Gatling Guns v1.4.0 starting, dir=" + dir)
 	loadState()
 	mu.Lock()
 	applyLocked() // last auto pick serves immediately; test in background

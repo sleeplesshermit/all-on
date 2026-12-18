@@ -39,12 +39,11 @@ func TestParseVLESSReality(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n.Name != "Sample-REALITY" || n.Outbound["flow"] != "xtls-rprx-vision" {
+	if n.Name != "Sample-REALITY" || n.Proxy["flow"] != "xtls-rprx-vision" || n.Proxy["type"] != "vless" {
 		t.Fatalf("bad node: %+v", n)
 	}
-	tls := n.Outbound["tls"].(map[string]interface{})
-	reality := tls["reality"].(map[string]interface{})
-	if reality["public_key"] == "" || reality["short_id"] != "abcd" {
+	reality := n.Proxy["reality-opts"].(map[string]interface{})
+	if reality["public-key"] == "" || reality["short-id"] != "abcd" {
 		t.Fatalf("reality not parsed: %+v", reality)
 	}
 }
@@ -54,7 +53,7 @@ func TestParseClashYAML(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(nodes) != 2 || nodes[0].Name != "Sample JP" || nodes[1].Outbound["type"] != "shadowsocks" {
+	if len(nodes) != 2 || nodes[0].Name != "Sample JP" || nodes[1].Proxy["type"] != "ss" {
 		t.Fatalf("bad nodes: %+v", nodes)
 	}
 }
@@ -71,19 +70,18 @@ func TestParseV2RaySub(t *testing.T) {
 	}
 }
 
-func TestXHTTPGoesToXray(t *testing.T) {
+func TestXHTTPClashNative(t *testing.T) {
 	link := "vless://11111111-2222-3333-4444-555555555555@example.com:443?encryption=none&security=tls&sni=example.com&type=xhttp&path=%2Fsample&host=example.com&mode=auto#Sample-XHTTP"
 	n, err := ParseLink(link)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n.Core != "xray" {
-		t.Fatalf("want xray core, got %+v", n)
+	if n.Proxy["network"] != "xhttp" {
+		t.Fatalf("want xhttp network, got %+v", n.Proxy)
 	}
-	stream := n.Xray["streamSettings"].(map[string]interface{})
-	xh := stream["xhttpSettings"].(map[string]interface{})
-	if stream["network"] != "xhttp" || xh["path"] != "/sample" || xh["mode"] != "auto" {
-		t.Fatalf("bad xhttp settings: %+v", stream)
+	xh := n.Proxy["xhttp-opts"].(map[string]interface{})
+	if xh["path"] != "/sample" || xh["mode"] != "auto" || xh["host"] != "example.com" {
+		t.Fatalf("bad xhttp settings: %+v", xh)
 	}
 }
 
@@ -107,7 +105,7 @@ func TestParseXHTTPYAML(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(nodes) != 1 || nodes[0].Core != "xray" {
+	if len(nodes) != 1 || nodes[0].Proxy["network"] != "xhttp" {
 		t.Fatalf("bad: %+v", nodes)
 	}
 }
@@ -138,11 +136,15 @@ func TestMultiLineLinkList(t *testing.T) {
 	}
 }
 
-func TestH3OnlyFlag(t *testing.T) {
+func TestH3XHTTPPreserved(t *testing.T) {
 	y := "proxies:\n  - name: H3\n    type: vless\n    server: x.example.com\n    port: 10123\n    uuid: 11111111-2222-3333-4444-555555555555\n    tls: true\n    servername: x.example.com\n    alpn: [h3]\n    network: xhttp\n    xhttp-opts: {path: /s, host: x.example.com, mode: stream-one}\n"
 	nodes, err := parseClashYAML(y)
-	if err != nil || len(nodes) != 1 || !nodes[0].H3Only || nodes[0].Core != "xray" {
+	if err != nil || len(nodes) != 1 {
 		t.Fatalf("bad: %+v %v", nodes, err)
+	}
+	alpn, _ := nodes[0].Proxy["alpn"].([]interface{})
+	if len(alpn) != 1 || alpn[0] != "h3" || nodes[0].Proxy["network"] != "xhttp" {
+		t.Fatalf("h3 xhttp not preserved for Concord: %+v", nodes[0].Proxy)
 	}
 }
 
@@ -158,5 +160,74 @@ func TestPickFastest(t *testing.T) {
 	}
 	if got := pickFastest([]int{-1, 500}, 0); got != 1 { // failover from dead
 		t.Fatalf("failover want 1 got %d", got)
+	}
+}
+
+// v1.3 state nodes (sing-box outbound / xray outbound) convert to Clash.
+func TestLegacyNodeConversion(t *testing.T) {
+	sb := Node{Name: "old-reality", Outbound: map[string]interface{}{
+		"type": "vless", "server": "a.example.com", "server_port": float64(443),
+		"uuid": "u1", "flow": "xtls-rprx-vision",
+		"tls": map[string]interface{}{"enabled": true, "server_name": "www.microsoft.com",
+			"utls":    map[string]interface{}{"enabled": true, "fingerprint": "chrome"},
+			"reality": map[string]interface{}{"enabled": true, "public_key": "PK", "short_id": "ab"}},
+	}}
+	if !sb.ensureProxy() || sb.Proxy["type"] != "vless" || sb.Proxy["port"] != 443 {
+		t.Fatalf("sing-box legacy: %+v", sb)
+	}
+	if sb.Proxy["reality-opts"].(map[string]interface{})["public-key"] != "PK" {
+		t.Fatalf("reality legacy: %+v", sb.Proxy)
+	}
+	xr := Node{Name: "old-xhttp", Core: "xray", H3Only: true, Xray: map[string]interface{}{
+		"protocol": "vless",
+		"settings": map[string]interface{}{"vnext": []interface{}{map[string]interface{}{
+			"address": "x.example.com", "port": float64(10123),
+			"users": []interface{}{map[string]interface{}{"id": "u2"}}}}},
+		"streamSettings": map[string]interface{}{"network": "xhttp", "security": "tls",
+			"xhttpSettings": map[string]interface{}{"path": "/s", "host": "x.example.com", "mode": "stream-one"},
+			"tlsSettings":   map[string]interface{}{"serverName": "x.example.com", "fingerprint": "firefox", "alpn": []interface{}{"h3"}}},
+	}}
+	if !xr.ensureProxy() || xr.Proxy["network"] != "xhttp" || xr.Proxy["port"] != 10123 {
+		t.Fatalf("xray legacy: %+v", xr)
+	}
+	if xr.Proxy["xhttp-opts"].(map[string]interface{})["mode"] != "stream-one" {
+		t.Fatalf("xhttp legacy opts: %+v", xr.Proxy)
+	}
+}
+
+// Six enabled slots -> six proxies + six pinned listeners, unique names
+// even when two slots hold the same node name.
+func TestBuildConfigSixSlots(t *testing.T) {
+	state = State{}
+	for i := 0; i < numSlots; i++ {
+		n, err := ParseLink(sampleVLESS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		state.Slots[i] = Slot{Enabled: true, Port: 9090 + i, Nodes: []Node{n}}
+	}
+	cfg, active := buildConfig()
+	if active != 6 {
+		t.Fatalf("active=%d want 6", active)
+	}
+	proxies := cfg["proxies"].([]interface{})
+	listeners := cfg["listeners"].([]interface{})
+	if len(proxies) != 6 || len(listeners) != 6 {
+		t.Fatalf("proxies=%d listeners=%d", len(proxies), len(listeners))
+	}
+	seen := map[string]bool{}
+	for i, l := range listeners {
+		lm := l.(map[string]interface{})
+		if lm["port"] != 9090+i || lm["type"] != "socks" {
+			t.Fatalf("listener %d: %+v", i, lm)
+		}
+		name := lm["proxy"].(string)
+		if seen[name] {
+			t.Fatalf("duplicate proxy name %q", name)
+		}
+		seen[name] = true
+		if proxies[i].(map[string]interface{})["name"] != name {
+			t.Fatalf("listener/proxy name mismatch at %d", i)
+		}
 	}
 }

@@ -31,7 +31,7 @@ func TestEchoEndpointsNoPlainHTTPTrace(t *testing.T) {
 }
 
 func TestPickFastestAllDeadKeepsCurrent(t *testing.T) {
-	if pick := pickFastest([]int{-1, -1, -2}, 1); pick != -1 {
+	if pick := pickFastest([]int{-1, -1, -1}, 1); pick != -1 {
 		t.Fatalf("all dead: pick=%d, want -1 (caller keeps current pick)", pick)
 	}
 	if pick := pickFastest([]int{-1, 300, 100}, 1); pick != 2 {

@@ -16,76 +16,204 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Node is one resolved proxy node: display name + sing-box outbound object.
+// Node is one resolved proxy node: display name + a Clash/mihomo proxy
+// entry, handed to the Concord core as-is. The legacy fields decode
+// v1.3-and-earlier gatling.json/allon.json state (sing-box outbound /
+// xray outbound) and are converted to Proxy on load, then dropped.
 type Node struct {
 	Name     string                 `json:"name"`
-	Core     string                 `json:"core,omitempty"`   // "" or "sing-box"; "xray" for XHTTP
-	H3Only   bool                   `json:"h3Only,omitempty"` // XHTTP alpn:[h3] only; xray dials h2/TCP
-	Outbound map[string]interface{} `json:"outbound,omitempty"`
-	Xray     map[string]interface{} `json:"xray,omitempty"`
+	Proxy    map[string]interface{} `json:"proxy,omitempty"`
+	Core     string                 `json:"core,omitempty"`     // legacy, decode-only
+	H3Only   bool                   `json:"h3Only,omitempty"`   // legacy, decode-only
+	Outbound map[string]interface{} `json:"outbound,omitempty"` // legacy sing-box, decode-only
+	Xray     map[string]interface{} `json:"xray,omitempty"`     // legacy xray, decode-only
 }
 
-func h3Only(alpn []string) bool {
-	hasH3, hasOther := false, false
-	for _, a := range alpn {
-		if a == "h3" {
-			hasH3 = true
-		} else {
-			hasOther = true
-		}
+// ensureProxy converts a legacy (pre-v1.4) node to a Clash proxy entry.
+func (n *Node) ensureProxy() bool {
+	if len(n.Proxy) > 0 {
+		n.Core, n.H3Only, n.Outbound, n.Xray = "", false, nil, nil
+		return true
 	}
-	return hasH3 && !hasOther
+	var p map[string]interface{}
+	if len(n.Xray) > 0 {
+		p = xrayToClash(n.Xray)
+	} else if len(n.Outbound) > 0 {
+		p = singboxToClash(n.Outbound)
+	}
+	if len(p) == 0 {
+		return false
+	}
+	n.Proxy = p
+	n.Core, n.H3Only, n.Outbound, n.Xray = "", false, nil, nil
+	return true
 }
 
-// xrayVLESS builds an xray-core outbound for a VLESS+XHTTP node.
-func xrayVLESS(server string, port int, uuid, flow, security, sni, fp, pbk, sid, path, host, mode string, alpn []string, insecure bool) map[string]interface{} {
-	user := map[string]interface{}{"id": uuid, "encryption": "none"}
-	if flow != "" {
-		user["flow"] = flow
+func asMap(v interface{}) map[string]interface{} {
+	if m, ok := v.(map[string]interface{}); ok {
+		return m
 	}
-	xh := map[string]interface{}{}
-	if path != "" {
-		xh["path"] = path
+	return nil
+}
+func asStr(v interface{}) string {
+	switch s := v.(type) {
+	case string:
+		return s
+	case float64:
+		return strconv.Itoa(int(s))
+	case int:
+		return strconv.Itoa(s)
+	case bool:
+		return strconv.FormatBool(s)
 	}
-	if host != "" {
-		xh["host"] = host
+	return ""
+}
+func asInt(v interface{}) int {
+	switch n := v.(type) {
+	case float64:
+		return int(n)
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case string:
+		i, _ := strconv.Atoi(n)
+		return i
 	}
-	if mode != "" {
-		xh["mode"] = mode
-	}
-	stream := map[string]interface{}{"network": "xhttp", "xhttpSettings": xh}
-	if security == "reality" {
-		stream["security"] = "reality"
-		if fp == "" {
-			fp = "chrome"
+	return 0
+}
+func asBool(v interface{}) bool { b, _ := v.(bool); return b }
+
+// singboxToClash converts a v1.3 sing-box outbound object to Clash form.
+func singboxToClash(o map[string]interface{}) map[string]interface{} {
+	typ := asStr(o["type"])
+	p := map[string]interface{}{"server": o["server"], "port": asInt(o["server_port"]), "udp": true}
+	switch typ {
+	case "vless":
+		p["type"], p["uuid"] = "vless", o["uuid"]
+		if f := asStr(o["flow"]); f != "" {
+			p["flow"] = f
 		}
-		stream["realitySettings"] = map[string]interface{}{"serverName": sni, "fingerprint": fp, "publicKey": pbk, "shortId": sid}
-	} else if security == "tls" {
-		stream["security"] = "tls"
-		if fp == "" {
-			fp = "chrome"
+	case "vmess":
+		p["type"], p["uuid"] = "vmess", o["uuid"]
+		p["alterId"] = asInt(o["alter_id"])
+		p["cipher"] = asStr(o["security"])
+		if p["cipher"] == "" {
+			p["cipher"] = "auto"
 		}
-		tls := map[string]interface{}{"serverName": sni, "fingerprint": fp, "allowInsecure": insecure}
-		// XHTTP over TLS runs on HTTP/2. Mihomo configs often list alpn:[h3]
-		// (QUIC) which xray would negotiate then fail/EOF. Keep h2 only.
-		var filtered []string
-		for _, a := range alpn {
-			if a == "h2" || a == "http/1.1" {
-				filtered = append(filtered, a)
+	case "trojan":
+		p["type"], p["password"] = "trojan", o["password"]
+	case "shadowsocks":
+		p["type"], p["cipher"], p["password"] = "ss", o["method"], o["password"]
+	case "hysteria2":
+		p["type"], p["password"] = "hysteria2", o["password"]
+		if ob := asMap(o["obfs"]); ob != nil {
+			p["obfs"], p["obfs-password"] = ob["type"], ob["password"]
+		}
+	default:
+		return nil
+	}
+	if tls := asMap(o["tls"]); tls != nil && asBool(tls["enabled"]) {
+		if typ != "hysteria2" && typ != "trojan" {
+			p["tls"] = true
+		}
+		if sni := asStr(tls["server_name"]); sni != "" {
+			p["servername"] = sni
+			if typ == "trojan" || typ == "hysteria2" {
+				p["sni"] = sni
 			}
 		}
-		if len(filtered) == 0 {
-			filtered = []string{"h2", "http/1.1"}
+		if asBool(tls["insecure"]) {
+			p["skip-cert-verify"] = true
 		}
-		tls["alpn"] = filtered
-		stream["tlsSettings"] = tls
+		if alpn := tls["alpn"]; alpn != nil {
+			p["alpn"] = alpn
+		}
+		if utls := asMap(tls["utls"]); utls != nil {
+			if fp := asStr(utls["fingerprint"]); fp != "" {
+				p["client-fingerprint"] = fp
+			}
+		}
+		if r := asMap(tls["reality"]); r != nil && asBool(r["enabled"]) {
+			p["reality-opts"] = map[string]interface{}{
+				"public-key": r["public_key"], "short-id": r["short_id"]}
+		}
 	}
-	return map[string]interface{}{
-		"protocol": "vless",
-		"settings": map[string]interface{}{"vnext": []interface{}{map[string]interface{}{
-			"address": server, "port": port, "users": []interface{}{user}}}},
-		"streamSettings": stream,
+	if tr := asMap(o["transport"]); tr != nil {
+		switch asStr(tr["type"]) {
+		case "ws":
+			p["network"] = "ws"
+			opts := map[string]interface{}{}
+			if path := asStr(tr["path"]); path != "" {
+				opts["path"] = path
+			}
+			if h := asMap(tr["headers"]); h != nil {
+				opts["headers"] = h
+			}
+			p["ws-opts"] = opts
+		case "grpc":
+			p["network"] = "grpc"
+			p["grpc-opts"] = map[string]interface{}{"grpc-service-name": tr["service_name"]}
+		case "httpupgrade":
+			p["network"] = "httpupgrade"
+			p["httpupgrade-opts"] = map[string]interface{}{"path": tr["path"], "host": tr["host"]}
+		}
 	}
+	return p
+}
+
+// xrayToClash converts a v1.3 xray VLESS+XHTTP outbound to Clash form.
+// XHTTP alpn is preserved, so h3-only nodes now dial over QUIC natively.
+func xrayToClash(x map[string]interface{}) map[string]interface{} {
+	settings := asMap(x["settings"])
+	vnext, _ := settings["vnext"].([]interface{})
+	if len(vnext) == 0 {
+		return nil
+	}
+	vn := asMap(vnext[0])
+	users, _ := vn["users"].([]interface{})
+	if len(users) == 0 {
+		return nil
+	}
+	user := asMap(users[0])
+	p := map[string]interface{}{
+		"type": "vless", "server": vn["address"], "port": asInt(vn["port"]),
+		"uuid": user["id"], "udp": true, "network": "xhttp",
+	}
+	if f := asStr(user["flow"]); f != "" {
+		p["flow"] = f
+	}
+	stream := asMap(x["streamSettings"])
+	if xh := asMap(stream["xhttpSettings"]); xh != nil {
+		opts := map[string]interface{}{}
+		for _, k := range []string{"path", "host", "mode"} {
+			if v := asStr(xh[k]); v != "" {
+				opts[k] = v
+			}
+		}
+		p["xhttp-opts"] = opts
+	}
+	switch asStr(stream["security"]) {
+	case "reality":
+		p["tls"] = true
+		rs := asMap(stream["realitySettings"])
+		p["servername"] = rs["serverName"]
+		p["client-fingerprint"] = rs["fingerprint"]
+		p["reality-opts"] = map[string]interface{}{
+			"public-key": rs["publicKey"], "short-id": rs["shortId"]}
+	case "tls":
+		p["tls"] = true
+		ts := asMap(stream["tlsSettings"])
+		p["servername"] = ts["serverName"]
+		p["client-fingerprint"] = ts["fingerprint"]
+		if asBool(ts["allowInsecure"]) {
+			p["skip-cert-verify"] = true
+		}
+		if alpn := ts["alpn"]; alpn != nil {
+			p["alpn"] = alpn
+		}
+	}
+	return p
 }
 
 func b64decode(s string) ([]byte, error) {
@@ -116,11 +244,11 @@ func nameOf(u *url.URL, fallback string) string {
 	return fallback
 }
 
-// tlsBlock builds a sing-box tls object from share-link query params.
-func tlsBlock(q url.Values, host string) map[string]interface{} {
+// applySecurity fills Clash TLS/REALITY fields from share-link params.
+func applySecurity(p map[string]interface{}, q url.Values, host, sniKey string) {
 	sec := q.Get("security")
 	if sec != "tls" && sec != "reality" {
-		return nil
+		return
 	}
 	sni := q.Get("sni")
 	if sni == "" {
@@ -129,88 +257,95 @@ func tlsBlock(q url.Values, host string) map[string]interface{} {
 	if sni == "" {
 		sni = host
 	}
-	tls := map[string]interface{}{"enabled": true, "server_name": sni}
+	p["tls"] = true
+	p[sniKey] = sni
 	if q.Get("allowInsecure") == "1" || q.Get("insecure") == "1" {
-		tls["insecure"] = true
+		p["skip-cert-verify"] = true
 	}
 	if alpn := q.Get("alpn"); alpn != "" {
-		tls["alpn"] = strings.Split(alpn, ",")
+		p["alpn"] = strings.Split(alpn, ",")
 	}
 	fp := q.Get("fp")
 	if fp == "" {
 		fp = "chrome"
 	}
-	tls["utls"] = map[string]interface{}{"enabled": true, "fingerprint": fp}
+	p["client-fingerprint"] = fp
 	if sec == "reality" {
-		tls["reality"] = map[string]interface{}{
-			"enabled":    true,
-			"public_key": q.Get("pbk"),
-			"short_id":   q.Get("sid"),
-		}
+		p["reality-opts"] = map[string]interface{}{
+			"public-key": q.Get("pbk"), "short-id": q.Get("sid")}
 	}
-	return tls
 }
 
-func transportBlock(q url.Values) (map[string]interface{}, error) {
+// applyTransport fills Clash network/*-opts from share-link params.
+func applyTransport(p map[string]interface{}, q url.Values) error {
 	switch q.Get("type") {
 	case "", "tcp", "raw", "none":
-		return nil, nil
+		return nil
 	case "ws":
-		t := map[string]interface{}{"type": "ws", "path": q.Get("path")}
-		if h := q.Get("host"); h != "" {
-			t["headers"] = map[string]interface{}{"Host": h}
+		p["network"] = "ws"
+		opts := map[string]interface{}{}
+		if path := q.Get("path"); path != "" {
+			opts["path"] = path
 		}
-		return t, nil
+		if h := q.Get("host"); h != "" {
+			opts["headers"] = map[string]interface{}{"Host": h}
+		}
+		p["ws-opts"] = opts
 	case "grpc":
-		return map[string]interface{}{"type": "grpc", "service_name": q.Get("serviceName")}, nil
+		p["network"] = "grpc"
+		p["grpc-opts"] = map[string]interface{}{"grpc-service-name": q.Get("serviceName")}
 	case "httpupgrade":
-		t := map[string]interface{}{"type": "httpupgrade", "path": q.Get("path")}
-		if h := q.Get("host"); h != "" {
-			t["host"] = h
+		p["network"] = "httpupgrade"
+		opts := map[string]interface{}{}
+		if path := q.Get("path"); path != "" {
+			opts["path"] = path
 		}
-		return t, nil
+		if h := q.Get("host"); h != "" {
+			opts["host"] = h
+		}
+		p["httpupgrade-opts"] = opts
 	case "xhttp", "splithttp":
-		return nil, fmt.Errorf("XHTTP transport is not supported by sing-box (xray-only)")
+		p["network"] = "xhttp"
+		opts := map[string]interface{}{}
+		for _, k := range []string{"path", "host", "mode"} {
+			if v := q.Get(k); v != "" {
+				opts[k] = v
+			}
+		}
+		p["xhttp-opts"] = opts
+	case "h2", "http":
+		p["network"] = "h2"
+		opts := map[string]interface{}{}
+		if path := q.Get("path"); path != "" {
+			opts["path"] = path
+		}
+		if h := q.Get("host"); h != "" {
+			opts["host"] = []string{h}
+		}
+		p["h2-opts"] = opts
 	default:
-		return nil, fmt.Errorf("unsupported transport %q", q.Get("type"))
+		return fmt.Errorf("unsupported transport %q", q.Get("type"))
 	}
+	return nil
 }
 
 func parseVLESS(u *url.URL) (Node, error) {
 	q := u.Query()
-	out := map[string]interface{}{
-		"type": "vless", "server": u.Hostname(), "server_port": portOf(u, 443),
-		"uuid": u.User.Username(),
+	p := map[string]interface{}{
+		"type": "vless", "server": u.Hostname(), "port": portOf(u, 443),
+		"uuid": u.User.Username(), "udp": true,
 	}
 	if f := q.Get("flow"); f != "" {
-		out["flow"] = f
+		p["flow"] = f
 	}
-	if tls := tlsBlock(q, u.Hostname()); tls != nil {
-		out["tls"] = tls
+	if enc := q.Get("encryption"); enc != "" && enc != "none" {
+		p["encryption"] = enc
 	}
-	if q.Get("type") == "xhttp" || q.Get("type") == "splithttp" {
-		sni := q.Get("sni")
-		if sni == "" {
-			sni = u.Hostname()
-		}
-		var alpn []string
-		if a := q.Get("alpn"); a != "" {
-			alpn = strings.Split(a, ",")
-		}
-		x := xrayVLESS(u.Hostname(), portOf(u, 443), u.User.Username(), q.Get("flow"),
-			q.Get("security"), sni, q.Get("fp"), q.Get("pbk"), q.Get("sid"),
-			q.Get("path"), q.Get("host"), q.Get("mode"), alpn,
-			q.Get("allowInsecure") == "1" || q.Get("insecure") == "1")
-		return Node{Name: nameOf(u, "vless "+u.Hostname()), Core: "xray", Xray: x, H3Only: h3Only(alpn)}, nil
-	}
-	tr, err := transportBlock(q)
-	if err != nil {
+	applySecurity(p, q, u.Hostname(), "servername")
+	if err := applyTransport(p, q); err != nil {
 		return Node{}, err
 	}
-	if tr != nil {
-		out["transport"] = tr
-	}
-	return Node{Name: nameOf(u, "vless "+u.Hostname()), Outbound: out}, nil
+	return Node{Name: nameOf(u, "vless "+u.Hostname()), Proxy: p}, nil
 }
 
 func parseVMess(link string) (Node, error) {
@@ -222,23 +357,16 @@ func parseVMess(link string) (Node, error) {
 	if err := json.Unmarshal(raw, &v); err != nil {
 		return Node{}, fmt.Errorf("vmess json: %w", err)
 	}
-	get := func(k string) string {
-		if s, ok := v[k].(string); ok {
-			return s
-		}
-		if f, ok := v[k].(float64); ok {
-			return strconv.Itoa(int(f))
-		}
-		return ""
-	}
+	get := func(k string) string { return asStr(v[k]) }
 	port, _ := strconv.Atoi(get("port"))
 	aid, _ := strconv.Atoi(get("aid"))
-	out := map[string]interface{}{
-		"type": "vmess", "server": get("add"), "server_port": port,
-		"uuid": get("id"), "security": "auto", "alter_id": aid,
+	cipher := get("scy")
+	if cipher == "" {
+		cipher = "auto"
 	}
-	if get("scy") != "" {
-		out["security"] = get("scy")
+	p := map[string]interface{}{
+		"type": "vmess", "server": get("add"), "port": port,
+		"uuid": get("id"), "alterId": aid, "cipher": cipher, "udp": true,
 	}
 	q := url.Values{}
 	q.Set("security", get("tls"))
@@ -247,53 +375,47 @@ func parseVMess(link string) (Node, error) {
 	q.Set("path", get("path"))
 	q.Set("type", get("net"))
 	q.Set("serviceName", get("path"))
-	if tls := tlsBlock(q, get("add")); tls != nil {
-		out["tls"] = tls
+	if get("alpn") != "" {
+		q.Set("alpn", get("alpn"))
 	}
-	tr, err := transportBlock(q)
-	if err != nil {
+	if get("fp") != "" {
+		q.Set("fp", get("fp"))
+	}
+	applySecurity(p, q, get("add"), "servername")
+	if err := applyTransport(p, q); err != nil {
 		return Node{}, err
-	}
-	if tr != nil {
-		out["transport"] = tr
 	}
 	name := get("ps")
 	if name == "" {
 		name = "vmess " + get("add")
 	}
-	return Node{Name: name, Outbound: out}, nil
+	return Node{Name: name, Proxy: p}, nil
 }
 
 func parseTrojan(u *url.URL) (Node, error) {
 	q := u.Query()
-	out := map[string]interface{}{
-		"type": "trojan", "server": u.Hostname(), "server_port": portOf(u, 443),
-		"password": u.User.Username(),
+	pw, _ := url.PathUnescape(u.User.Username())
+	p := map[string]interface{}{
+		"type": "trojan", "server": u.Hostname(), "port": portOf(u, 443),
+		"password": pw, "udp": true,
 	}
 	if q.Get("security") == "" {
 		q.Set("security", "tls")
 	}
-	if tls := tlsBlock(q, u.Hostname()); tls != nil {
-		out["tls"] = tls
-	}
-	tr, err := transportBlock(q)
-	if err != nil {
+	applySecurity(p, q, u.Hostname(), "sni")
+	delete(p, "tls") // trojan implies TLS in Clash form
+	if err := applyTransport(p, q); err != nil {
 		return Node{}, err
 	}
-	if tr != nil {
-		out["transport"] = tr
-	}
-	return Node{Name: nameOf(u, "trojan "+u.Hostname()), Outbound: out}, nil
+	return Node{Name: nameOf(u, "trojan "+u.Hostname()), Proxy: p}, nil
 }
 
 func parseSS(u *url.URL) (Node, error) {
-	// ss://base64(method:password)@host:port#name  OR  ss://base64(method:password@host:port)#name
 	var method, password, host string
 	var port int
 	if u.Host != "" && u.User != nil {
 		cred, err := b64decode(u.User.Username())
 		if err != nil {
-			// plain method:password form
 			method = u.User.Username()
 			password, _ = u.User.Password()
 		} else {
@@ -317,31 +439,45 @@ func parseSS(u *url.URL) (Node, error) {
 		password, _ = inner.User.Password()
 		host, port = inner.Hostname(), portOf(inner, 8388)
 	}
-	out := map[string]interface{}{
-		"type": "shadowsocks", "server": host, "server_port": port,
-		"method": method, "password": password,
+	p := map[string]interface{}{
+		"type": "ss", "server": host, "port": port,
+		"cipher": method, "password": password, "udp": true,
 	}
-	return Node{Name: nameOf(u, "ss "+host), Outbound: out}, nil
+	return Node{Name: nameOf(u, "ss "+host), Proxy: p}, nil
 }
 
 func parseHysteria2(u *url.URL) (Node, error) {
 	q := u.Query()
-	out := map[string]interface{}{
-		"type": "hysteria2", "server": u.Hostname(), "server_port": portOf(u, 443),
-		"password": u.User.Username(),
+	pw := u.User.Username()
+	if pass, ok := u.User.Password(); ok && pass != "" {
+		pw = pw + ":" + pass
 	}
-	tls := map[string]interface{}{"enabled": true, "server_name": u.Hostname(), "alpn": []string{"h3"}}
-	if sni := q.Get("sni"); sni != "" {
-		tls["server_name"] = sni
+	if un, err := url.PathUnescape(pw); err == nil {
+		pw = un
 	}
+	p := map[string]interface{}{
+		"type": "hysteria2", "server": u.Hostname(), "port": portOf(u, 443),
+		"password": pw, "udp": true,
+	}
+	sni := q.Get("sni")
+	if sni == "" {
+		sni = u.Hostname()
+	}
+	p["sni"] = sni
 	if q.Get("insecure") == "1" {
-		tls["insecure"] = true
+		p["skip-cert-verify"] = true
 	}
-	out["tls"] = tls
+	if alpn := q.Get("alpn"); alpn != "" {
+		p["alpn"] = strings.Split(alpn, ",")
+	}
 	if obfs := q.Get("obfs"); obfs != "" {
-		out["obfs"] = map[string]interface{}{"type": obfs, "password": q.Get("obfs-password")}
+		p["obfs"] = obfs
+		p["obfs-password"] = q.Get("obfs-password")
 	}
-	return Node{Name: nameOf(u, "hysteria2 "+u.Hostname()), Outbound: out}, nil
+	if mport := q.Get("mport"); mport != "" {
+		p["ports"] = mport
+	}
+	return Node{Name: nameOf(u, "hysteria2 "+u.Hostname()), Proxy: p}, nil
 }
 
 // ParseLink parses one share link into a Node.
@@ -386,181 +522,35 @@ func parseLinkList(text string) []Node {
 	return nodes
 }
 
-// ---- mihomo / Clash YAML ----
-
-type clashProxy struct {
-	Name        string                 `yaml:"name"`
-	Type        string                 `yaml:"type"`
-	Server      string                 `yaml:"server"`
-	Port        int                    `yaml:"port"`
-	UUID        string                 `yaml:"uuid"`
-	Password    string                 `yaml:"password"`
-	Cipher      string                 `yaml:"cipher"`
-	Flow        string                 `yaml:"flow"`
-	TLS         bool                   `yaml:"tls"`
-	SNI         string                 `yaml:"servername"`
-	SNIAlt      string                 `yaml:"sni"`
-	SkipVerify  bool                   `yaml:"skip-cert-verify"`
-	Network     string                 `yaml:"network"`
-	ALPN        []string               `yaml:"alpn"`
-	AlterID     int                    `yaml:"alterId"`
-	Reality     map[string]interface{} `yaml:"reality-opts"`
-	WSOpts      map[string]interface{} `yaml:"ws-opts"`
-	GRPCOpts    map[string]interface{} `yaml:"grpc-opts"`
-	Obfs        string                 `yaml:"obfs"`
-	ObfsPass    string                 `yaml:"obfs-password"`
-	Fingerprint string                 `yaml:"client-fingerprint"`
-	XHTTPOpts   map[string]interface{} `yaml:"xhttp-opts"`
-}
-
-func (p clashProxy) toNode() (Node, error) {
-	out := map[string]interface{}{"server": p.Server, "server_port": p.Port}
-	sni := p.SNI
-	if sni == "" {
-		sni = p.SNIAlt
-	}
-	if sni == "" {
-		sni = p.Server
-	}
-	mkTLS := func() map[string]interface{} {
-		tls := map[string]interface{}{"enabled": true, "server_name": sni}
-		if p.SkipVerify {
-			tls["insecure"] = true
-		}
-		if len(p.ALPN) > 0 {
-			tls["alpn"] = p.ALPN
-		}
-		fp := p.Fingerprint
-		if fp == "" {
-			fp = "chrome"
-		}
-		tls["utls"] = map[string]interface{}{"enabled": true, "fingerprint": fp}
-		if p.Reality != nil {
-			tls["reality"] = map[string]interface{}{
-				"enabled":    true,
-				"public_key": fmt.Sprint(p.Reality["public-key"]),
-				"short_id":   fmt.Sprint(p.Reality["short-id"]),
-			}
-		}
-		return tls
-	}
-	switch strings.ToLower(p.Type) {
-	case "vless":
-		out["type"] = "vless"
-		out["uuid"] = p.UUID
-		if p.Flow != "" {
-			out["flow"] = p.Flow
-		}
-		if p.TLS || p.Reality != nil {
-			out["tls"] = mkTLS()
-		}
-	case "vmess":
-		out["type"] = "vmess"
-		out["uuid"] = p.UUID
-		out["security"] = "auto"
-		if p.Cipher != "" && p.Cipher != "auto" {
-			out["security"] = p.Cipher
-		}
-		out["alter_id"] = p.AlterID
-		if p.TLS {
-			out["tls"] = mkTLS()
-		}
-	case "trojan":
-		out["type"] = "trojan"
-		out["password"] = p.Password
-		out["tls"] = mkTLS()
-	case "ss", "shadowsocks":
-		out["type"] = "shadowsocks"
-		out["method"] = p.Cipher
-		out["password"] = p.Password
-	case "hysteria2", "hy2":
-		out["type"] = "hysteria2"
-		out["password"] = p.Password
-		tls := mkTLS()
-		if len(p.ALPN) == 0 {
-			tls["alpn"] = []string{"h3"}
-		}
-		out["tls"] = tls
-		if p.Obfs != "" {
-			out["obfs"] = map[string]interface{}{"type": p.Obfs, "password": p.ObfsPass}
-		}
-	default:
-		return Node{}, fmt.Errorf("unsupported clash type %q", p.Type)
-	}
-	// transport
-	switch p.Network {
-	case "", "tcp":
-	case "ws":
-		tr := map[string]interface{}{"type": "ws"}
-		if p.WSOpts != nil {
-			if path, ok := p.WSOpts["path"].(string); ok {
-				tr["path"] = path
-			}
-			if headers, ok := p.WSOpts["headers"].(map[string]interface{}); ok {
-				if h, ok := headers["Host"].(string); ok {
-					tr["headers"] = map[string]interface{}{"Host": h}
-				}
-			}
-		}
-		out["transport"] = tr
-	case "grpc":
-		tr := map[string]interface{}{"type": "grpc"}
-		if p.GRPCOpts != nil {
-			if svc, ok := p.GRPCOpts["grpc-service-name"].(string); ok {
-				tr["service_name"] = svc
-			}
-		}
-		out["transport"] = tr
-	case "xhttp", "splithttp":
-		if strings.ToLower(p.Type) != "vless" {
-			return Node{}, fmt.Errorf("XHTTP supported for vless nodes only")
-		}
-		get := func(k string) string {
-			if p.XHTTPOpts != nil {
-				if v, ok := p.XHTTPOpts[k].(string); ok {
-					return v
-				}
-			}
-			return ""
-		}
-		sec := ""
-		var pbk, sid string
-		if p.Reality != nil {
-			sec = "reality"
-			pbk = fmt.Sprint(p.Reality["public-key"])
-			sid = fmt.Sprint(p.Reality["short-id"])
-		} else if p.TLS {
-			sec = "tls"
-		}
-		x := xrayVLESS(p.Server, p.Port, p.UUID, p.Flow, sec, sni, p.Fingerprint,
-			pbk, sid, get("path"), get("host"), get("mode"), p.ALPN, p.SkipVerify)
-		name := p.Name
-		if name == "" {
-			name = p.Type + " " + p.Server
-		}
-		return Node{Name: name, Core: "xray", Xray: x, H3Only: h3Only(p.ALPN)}, nil
-	default:
-		return Node{}, fmt.Errorf("unsupported network %q", p.Network)
-	}
-	name := p.Name
-	if name == "" {
-		name = p.Type + " " + p.Server
-	}
-	return Node{Name: name, Outbound: out}, nil
-}
+// ---- mihomo / Clash YAML: native to Concord, entries pass through ----
 
 func parseClashYAML(text string) ([]Node, error) {
 	var doc struct {
-		Proxies []clashProxy `yaml:"proxies"`
+		Proxies []map[string]interface{} `yaml:"proxies"`
 	}
 	if err := yaml.Unmarshal([]byte(text), &doc); err != nil {
 		return nil, err
 	}
 	var nodes []Node
 	for _, p := range doc.Proxies {
-		if n, err := p.toNode(); err == nil {
-			nodes = append(nodes, n)
+		if asStr(p["type"]) == "" || asStr(p["server"]) == "" {
+			continue
 		}
+		name := asStr(p["name"])
+		if name == "" {
+			name = asStr(p["type"]) + " " + asStr(p["server"])
+			p["name"] = name
+		}
+		if _, ok := p["udp"]; !ok {
+			p["udp"] = true
+		}
+		// Concord warns on redundant sni when servername is set (vless/vmess).
+		if asStr(p["servername"]) != "" {
+			if t := asStr(p["type"]); t != "trojan" && t != "hysteria2" && t != "hy2" {
+				delete(p, "sni")
+			}
+		}
+		nodes = append(nodes, Node{Name: name, Proxy: p})
 	}
 	if len(nodes) == 0 {
 		return nil, fmt.Errorf("no supported proxies in YAML")
@@ -588,7 +578,6 @@ func ResolveInput(input string) ([]Node, error) {
 		}
 		return parseSubBody(body)
 	}
-	// raw pasted content: yaml, base64 blob, or link list
 	return parseSubBody(input)
 }
 
@@ -613,17 +602,14 @@ func fetchSub(url string) (string, error) {
 
 func parseSubBody(body string) ([]Node, error) {
 	body = strings.TrimSpace(body)
-	// Clash/mihomo YAML?
 	if strings.Contains(body, "proxies:") {
 		if nodes, err := parseClashYAML(body); err == nil {
 			return nodes, nil
 		}
 	}
-	// Plain link list?
 	if nodes := parseLinkList(body); len(nodes) > 0 {
 		return nodes, nil
 	}
-	// Base64 blob (v2ray subscription)?
 	if raw, err := b64decode(body); err == nil {
 		if nodes := parseLinkList(string(raw)); len(nodes) > 0 {
 			return nodes, nil
@@ -632,7 +618,6 @@ func parseSubBody(body string) ([]Node, error) {
 			return parseClashYAML(string(raw))
 		}
 	}
-	// Single link with a parse error worth surfacing
 	if _, err := ParseLink(body); err != nil {
 		return nil, err
 	}
@@ -650,7 +635,6 @@ func localFilePath(input string) (string, bool) {
 			return "", false
 		}
 		p := u.Path
-		// file:///C:/... -> C:/... on Windows
 		if len(p) >= 3 && p[0] == '/' && p[2] == ':' {
 			p = p[1:]
 		}

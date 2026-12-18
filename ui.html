@@ -35,7 +35,7 @@ button.primary{background:#1f7a46;border-color:#1f7a46;color:#fff}
 .status .err{color:#e06c5b}
 footer{padding:0 22px 20px;color:#5d6572;font-size:12px}
 </style></head><body>
-<header><img src="/favicon.png" width="40" height="40" style="border-radius:9px" alt=""><h1>Gatling Guns</h1><span>6 SOCKS5 ports · sing-box + xray (XHTTP) dual core · paste node link(s) one per line, subscription, or local file path · Auto = fastest-node picking</span><button style="margin-left:auto" onclick="toggleLog()">Log</button><button onclick="quit()">Quit Gatling Guns</button></header>
+<header><img src="/favicon.png" width="40" height="40" style="border-radius:9px" alt=""><h1>Gatling Guns</h1><span>6 SOCKS5 ports · Concord (Rust) single core · XHTTP/h3 native · paste node link(s) one per line, subscription, or local file path · Auto = fastest-node picking</span><button style="margin-left:auto" onclick="toggleLog()">Log</button><button onclick="quit()">Quit Gatling Guns</button></header>
 <main id="cards"></main>
 <section id="logpanel" style="display:none;margin:0 22px 18px;background:#0b0d10;border:1px solid #262b34;border-radius:12px;padding:12px 14px">
 <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px"><b>Log</b><span style="color:#8b93a1;font-size:12px">gatling.log next to the exe · last 200 lines</span>
@@ -51,7 +51,7 @@ function render(){
   <section class="card ${s.enabled&&s.nodeNames.length?'on':''}" id="card-${s.index}">
     <div class="top"><span class="dot"></span>
       <span class="port"><small>socks5://127.0.0.1:</small>${s.port}</span>
-      <span style="font-size:11px;padding:2px 8px;border-radius:99px;border:1px solid ${s.core==='xray'?'#7a5a1f':'#2f6f4f'};color:${s.core==='xray'?'#e0b45b':'#3ecf7a'}">${s.core}</span>
+      <span style="font-size:11px;padding:2px 8px;border-radius:99px;border:1px solid #2f6f4f;color:#3ecf7a">${s.core}</span>
       <label class="switch"><input type="checkbox" id="en-${s.index}" ${s.enabled?'checked':''} onchange="save(${s.index})"><span class="track"></span></label>
     </div>
     <textarea id="in-${s.index}" placeholder="vless://… / vmess://… / trojan://… / ss://… / hysteria2://…&#10;or a v2ray / mihomo subscription URL&#10;or a local file path, e.g. C:\TDdownload\config.yaml" spellcheck="false">${esc(s.input)}</textarea>
