@@ -17,6 +17,15 @@ socks5://127.0.0.1:9094
 socks5://127.0.0.1:9095
 ```
 
+## v1.5.3 UI
+
+Compact layout: all six slots fit one screen (1080p and 1366x768) without
+scrolling. Redundant restatements removed — the toggle shows on/off, the
+Forward checkbox shows forward state, the core name lives in the header
+only. Errors, auto-rotate notes, latency and exit-IP results (timestamped,
+cleared when you edit a slot) stay visible; an edited slot's Apply button
+shows a dot until applied.
+
 ## How it works
 
 - Single core (v1.4): one [Concord](https://github.com/concord-net/concord)
@@ -24,8 +33,7 @@ socks5://127.0.0.1:9095
   SOCKS listener per slot. This replaces the v1.1-v1.3 sing-box + xray
   dual core: XHTTP — including `alpn: [h3]`-only nodes that xray (HTTP/2
   over TCP) could not dial — now works natively over QUIC, and mihomo YAML
-  proxy entries pass through to the core unchanged. Each slot card shows a
-  `concord` badge.
+  proxy entries pass through to the core unchanged.
 - The app itself is a small Go program: it parses your inputs, generates
   the Concord (Clash) profile `concord.yaml`, supervises the core
   (auto-restart on crash), and serves a tiny local web UI on

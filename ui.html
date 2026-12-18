@@ -4,68 +4,87 @@
 <style>
 :root{color-scheme:dark}
 *{box-sizing:border-box}
-body{margin:0;font:14px/1.45 system-ui,"Segoe UI",sans-serif;background:#101216;color:#e6e8ec}
-header{padding:18px 22px 6px;display:flex;align-items:baseline;gap:14px}
-h1{font-size:20px;margin:0;letter-spacing:.02em}
-header span{color:#8b93a1;font-size:12.5px}
-main{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:14px;padding:14px 22px 26px}
-.card{background:#171a20;border:1px solid #262b34;border-radius:12px;padding:14px 16px}
+body{margin:0;font:13px/1.4 system-ui,"Segoe UI",sans-serif;background:#101216;color:#e6e8ec}
+header{padding:10px 18px 2px;display:flex;align-items:center;gap:12px}
+header img{width:30px;height:30px;border-radius:7px}
+h1{font-size:18px;margin:0;letter-spacing:.02em;white-space:nowrap}
+header span{color:#8b93a1;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+main{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;padding:10px 18px 8px}
+@media(max-width:1100px){main{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:720px){main{grid-template-columns:1fr}header span{display:none}}
+.card{background:#171a20;border:1px solid #262b34;border-radius:10px;padding:10px 12px;min-width:0}
 .card.on{border-color:#2f6f4f}
-.top{display:flex;align-items:center;gap:10px;margin-bottom:10px}
-.port{font:600 15px ui-monospace,Consolas,monospace}
+.top{display:flex;align-items:center;gap:8px;margin-bottom:6px}
+.port{font:600 14px ui-monospace,Consolas,monospace}
 .port small{color:#8b93a1;font-weight:400}
-.dot{width:9px;height:9px;border-radius:50%;background:#4a505c;flex:none}
-.card.on .dot{background:#3ecf7a;box-shadow:0 0 8px #3ecf7a88}
-.switch{margin-left:auto;position:relative;width:44px;height:24px;flex:none}
+.switch{margin-left:auto;position:relative;width:40px;height:22px;flex:none}
 .switch input{opacity:0;width:100%;height:100%;position:absolute;margin:0;cursor:pointer}
 .track{position:absolute;inset:0;background:#2a2f38;border-radius:99px;transition:.15s;pointer-events:none}
-.track:after{content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:#9aa3b2;transition:.15s}
+.track:after{content:"";position:absolute;top:3px;left:3px;width:16px;height:16px;border-radius:50%;background:#9aa3b2;transition:.15s}
 .switch input:checked+.track{background:#1f7a46}
-.switch input:checked+.track:after{left:23px;background:#fff}
-textarea{width:100%;min-height:56px;resize:vertical;background:#101216;color:#e6e8ec;border:1px solid #262b34;border-radius:8px;padding:8px 10px;font:12px ui-monospace,Consolas,monospace}
+.switch input:checked+.track:after{left:21px;background:#fff}
+textarea{width:100%;height:38px;resize:vertical;background:#101216;color:#e6e8ec;border:1px solid #262b34;border-radius:7px;padding:5px 8px;font:11.5px/1.35 ui-monospace,Consolas,monospace}
 textarea:focus,select:focus,input:focus{outline:1px solid #3a6ea5}
-.row{display:flex;gap:8px;margin-top:9px;align-items:center}
-select{flex:1;min-width:0;background:#101216;color:#e6e8ec;border:1px solid #262b34;border-radius:8px;padding:7px 8px}
-input[type=number]{width:76px;background:#101216;color:#e6e8ec;border:1px solid #262b34;border-radius:8px;padding:7px 8px}
-input[type=text]{flex:1;min-width:0;background:#101216;color:#e6e8ec;border:1px solid #262b34;border-radius:8px;padding:7px 8px;font:12px ui-monospace,Consolas,monospace}
-.fwd{margin-top:9px;padding-top:9px;border-top:1px dashed #262b34}
+.row{display:flex;gap:7px;margin-top:6px;align-items:center}
+select{flex:1;min-width:0;background:#101216;color:#e6e8ec;border:1px solid #262b34;border-radius:7px;padding:5px 7px;font:inherit}
+input[type=number]{width:70px;background:#101216;color:#e6e8ec;border:1px solid #262b34;border-radius:7px;padding:5px 7px;font:inherit}
+input[type=text]{flex:1;min-width:0;background:#101216;color:#e6e8ec;border:1px solid #262b34;border-radius:7px;padding:5px 7px;font:11.5px ui-monospace,Consolas,monospace}
+.fwd{margin-top:7px;padding-top:7px;border-top:1px dashed #262b34}
 .fwd .lbl{font-size:12px;color:#8b93a1}
-button{background:#222833;color:#e6e8ec;border:1px solid #333b47;border-radius:8px;padding:7px 13px;cursor:pointer;font:inherit}
+button{background:#222833;color:#e6e8ec;border:1px solid #333b47;border-radius:7px;padding:5px 11px;cursor:pointer;font:inherit;white-space:nowrap}
 button:hover{background:#2a3242}
 button.primary{background:#1f7a46;border-color:#1f7a46;color:#fff}
-.status{margin-top:10px;font-size:12.5px;color:#8b93a1;min-height:18px;word-break:break-all}
+button.dirty{box-shadow:0 0 0 2px #b5892e}
+.status{margin-top:6px;font-size:12px;color:#8b93a1;min-height:17px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .status b{color:#3ecf7a;font-weight:600}
 .status .err{color:#e06c5b}
-footer{padding:0 22px 20px;color:#5d6572;font-size:12px}
+footer{padding:0 18px 10px;color:#5d6572;font-size:11.5px}
 </style></head><body>
-<header><img src="/favicon.png" width="40" height="40" style="border-radius:9px" alt=""><h1>Gatling Guns <span id="version" style="font-size:13px;color:#8b93a1;font-weight:400"></span></h1><span>6 SOCKS5 ports · per-slot TCP forward · Concord (Rust) single core · XHTTP/h3 native · paste node link(s) one per line, subscription, or local file path · Auto = fastest-node picking</span><button style="margin-left:auto" onclick="toggleLog()">Log</button><button onclick="quit()">Quit Gatling Guns</button></header>
+<header><img src="/favicon.png" alt=""><h1>Gatling Guns <span id="version" style="font-size:12px;color:#8b93a1;font-weight:400"></span></h1><span>6 SOCKS5 slots · per-slot TCP forward · Concord core · XHTTP/h3 · Auto = fastest node</span><button style="margin-left:auto" onclick="toggleLog()">Log</button><button onclick="quit()" title="Stop all ports and exit">Quit</button></header>
 <main id="cards"></main>
 <section id="logpanel" style="display:none;margin:0 22px 18px;background:#0b0d10;border:1px solid #262b34;border-radius:12px;padding:12px 14px">
 <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px"><b>Log</b><span style="color:#8b93a1;font-size:12px">gatling.log next to the exe · last 200 lines</span>
 <button style="margin-left:auto" onclick="loadLog()">Refresh</button><button onclick="copyLog()">Copy</button></div>
 <pre id="logtext" style="margin:0;max-height:340px;overflow:auto;font:11.5px/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-all;color:#c8cdd6">…</pre></section>
-<footer>Point an app at socks5://127.0.0.1:9090 (etc.). State lives in gatling.json next to the exe. Closing this tab does not stop the proxies — use Quit Gatling Guns to stop everything.</footer>
+<footer>State in gatling.json next to the exe · closing this tab does not stop the proxies — Quit does.</footer>
 <script>
 let slots=[];
 async function load(){const r=await fetch('/api/state');const d=await r.json();slots=d.slots;if(d.version)document.getElementById('version').textContent=d.version;render();}
 function esc(s){return s.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function statusText(s){
+  if(s.error)return s.error;
+  if(s.forwardError)return 'forward: '+s.forwardError;
+  if(!(s.enabled&&s.nodeNames.length))return '';
+  const p=[];
+  if(s.auto)p.push('auto ★');
+  if(s.statuses&&s.statuses[s.nodeIndex])p.push(s.statuses[s.nodeIndex]);
+  if(s.portNote)p.push(s.portNote);
+  if(s.lastTest)p.push('tested '+s.lastTest);
+  if(s.testing)p.push('testing…');
+  return p.join(' · ');
+}
+function statusHTML(s){
+  if(s.error)return '<span class="err">'+esc(s.error)+'</span>';
+  if(s.forwardError)return '<span class="err">forward: '+esc(s.forwardError)+'</span>';
+  return esc(statusText(s));
+}
+function dirty(i){const b=document.getElementById('apply-'+i);if(b){b.classList.add('dirty');b.textContent='Apply •';}const st=document.getElementById('st-'+i);if(st&&st.textContent.startsWith('exit IP'))st.textContent='';}
 function render(){
   document.getElementById('cards').innerHTML=slots.map(s=>`
   <section class="card ${s.enabled&&s.nodeNames.length?'on':''}" id="card-${s.index}">
-    <div class="top"><span class="dot"></span>
+    <div class="top">
       <span class="port"><small>socks5://127.0.0.1:</small>${s.port}</span>
-      <span style="font-size:11px;padding:2px 8px;border-radius:99px;border:1px solid #2f6f4f;color:#3ecf7a">${s.core}</span>
       <label class="switch"><input type="checkbox" id="en-${s.index}" ${s.enabled?'checked':''} onchange="save(${s.index})"><span class="track"></span></label>
     </div>
-    <textarea id="in-${s.index}" placeholder="vless://… / vmess://… / trojan://… / ss://… / hysteria2://…&#10;or a v2ray / mihomo subscription URL&#10;or a local file path, e.g. C:\TDdownload\config.yaml" spellcheck="false">${esc(s.input)}</textarea>
+    <textarea id="in-${s.index}" placeholder="vless://… / vmess://… / trojan://… / ss://… / hysteria2://…&#10;or a v2ray / mihomo subscription URL&#10;or a local file path, e.g. C:\TDdownload\config.yaml" spellcheck="false" oninput="dirty(${s.index})">${esc(s.input)}</textarea>
     <div class="row">
       <select id="node-${s.index}" onchange="saveManual(${s.index})" ${s.nodeNames.length?'':'disabled'}>
         ${s.nodeNames.length?s.nodeNames.map((n,i)=>`<option value="${i}" ${i===s.nodeIndex?'selected':''}>${s.auto&&i===s.nodeIndex?'★ ':''}${esc(n)}${s.statuses&&s.statuses[i]?' · '+esc(s.statuses[i]):''}</option>`).join(''):'<option>no node yet</option>'}
       </select>
-      <input type="number" id="port-${s.index}" value="${s.port}" min="1024" max="65535" title="local port">
+      <input type="number" id="port-${s.index}" oninput="dirty(${s.index})" value="${s.port}" min="1024" max="65535" title="local port">
     </div>
     <div class="row">
-      <button class="primary" onclick="save(${s.index})">Apply</button>
+      <button class="primary" id="apply-${s.index}" onclick="save(${s.index})">Apply</button>
       <button onclick="check(${s.index})">Check exit IP</button>
       <label style="display:flex;gap:5px;align-items:center;cursor:pointer" title="Test all nodes, keep fastest alive, re-test every 5 min"><input type="checkbox" id="auto-${s.index}" ${s.auto?'checked':''} onchange="save(${s.index})">Auto</label>
       <button onclick="testNow(${s.index})" ${s.nodeNames.length>1?'':'disabled'}>Test now</button>
@@ -73,13 +92,12 @@ function render(){
     <div class="fwd">
       <div class="row" style="margin-top:0">
         <label style="display:flex;gap:5px;align-items:center;cursor:pointer" title="Listen on a local TCP port and relay to a fixed destination through this slot's node — for apps with no proxy setting"><input type="checkbox" id="fwd-en-${s.index}" ${s.forward&&s.forward.enabled?'checked':''} onchange="save(${s.index})"><span class="lbl">Forward</span></label>
-        <input type="number" id="fwd-port-${s.index}" value="${s.forward&&s.forward.localPort?s.forward.localPort:''}" min="1" max="65535" placeholder="local" title="local listen port, e.g. 18090">
+        <input type="number" id="fwd-port-${s.index}" oninput="dirty(${s.index})" value="${s.forward&&s.forward.localPort?s.forward.localPort:''}" min="1" max="65535" placeholder="local" title="local listen port, e.g. 18090">
         <span class="lbl">→</span>
-        <input type="text" id="fwd-dest-${s.index}" value="${esc(s.forward?s.forward.dest||'':'')}" placeholder="host:port via this node" spellcheck="false" title="destination host:port, dialed through this slot's node">
+        <input type="text" id="fwd-dest-${s.index}" oninput="dirty(${s.index})" value="${esc(s.forward?s.forward.dest||'':'')}" placeholder="host:port via this node" spellcheck="false" title="destination host:port, dialed through this slot's node">
       </div>
-      ${s.forward&&s.forward.enabled?`<div class="status">${s.forwardError?`<span class="err">forward: ${esc(s.forwardError)}</span>`:(s.forwardOn?`forward <b>on</b> · 127.0.0.1:${s.forward.localPort} → ${esc(s.forward.dest)} via this slot`:'forward off (slot off)')}</div>`:''}
     </div>
-    <div class="status" id="st-${s.index}">${s.error?`<span class="err">${esc(s.error)}</span>`:(s.enabled&&s.nodeNames.length?`on · ${s.auto?'auto ★ ':''}${esc(s.nodeNames[s.nodeIndex]||'')}${s.statuses&&s.statuses[s.nodeIndex]?' · '+esc(s.statuses[s.nodeIndex]):''}${s.portNote?' · '+esc(s.portNote):''}${s.lastTest?' · tested '+esc(s.lastTest):''}${s.testing?' · testing…':''}`:'off')}</div>
+    <div class="status" id="st-${s.index}" title="${esc(statusText(s))}">${statusHTML(s)}</div>
   </section>`).join('');
 }
 async function save(i){
@@ -109,7 +127,7 @@ async function check(i){
   try{
     const r=await fetch('/api/check',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({index:i})});
     const d=await r.json();
-    st.innerHTML=d.error?'<span class="err">'+esc(d.error)+'</span>':`exit IP <b>${esc(d.ip.trim())}</b> · ${d.ms} ms`;
+    st.innerHTML=d.error?'<span class="err">'+esc(d.error)+'</span>':`exit IP <b>${esc(d.ip.trim())}</b> · ${d.ms} ms · ${new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'})}`;
   }catch(e){st.innerHTML='<span class="err">'+esc(String(e))+'</span>';}
 }
 async function quit(){

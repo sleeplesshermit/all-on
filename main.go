@@ -32,7 +32,7 @@ var uiHTML []byte
 //go:embed favicon.png
 var faviconPNG []byte
 
-const version = "v1.5.2"
+const version = "v1.5.3"
 const numSlots = 6
 const defaultBasePort = 9090
 
