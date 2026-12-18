@@ -27,6 +27,9 @@ textarea:focus,select:focus,input:focus{outline:1px solid #3a6ea5}
 .row{display:flex;gap:8px;margin-top:9px;align-items:center}
 select{flex:1;min-width:0;background:#101216;color:#e6e8ec;border:1px solid #262b34;border-radius:8px;padding:7px 8px}
 input[type=number]{width:76px;background:#101216;color:#e6e8ec;border:1px solid #262b34;border-radius:8px;padding:7px 8px}
+input[type=text]{flex:1;min-width:0;background:#101216;color:#e6e8ec;border:1px solid #262b34;border-radius:8px;padding:7px 8px;font:12px ui-monospace,Consolas,monospace}
+.fwd{margin-top:9px;padding-top:9px;border-top:1px dashed #262b34}
+.fwd .lbl{font-size:12px;color:#8b93a1}
 button{background:#222833;color:#e6e8ec;border:1px solid #333b47;border-radius:8px;padding:7px 13px;cursor:pointer;font:inherit}
 button:hover{background:#2a3242}
 button.primary{background:#1f7a46;border-color:#1f7a46;color:#fff}
@@ -35,7 +38,7 @@ button.primary{background:#1f7a46;border-color:#1f7a46;color:#fff}
 .status .err{color:#e06c5b}
 footer{padding:0 22px 20px;color:#5d6572;font-size:12px}
 </style></head><body>
-<header><img src="/favicon.png" width="40" height="40" style="border-radius:9px" alt=""><h1>Gatling Guns</h1><span>6 SOCKS5 ports · Concord (Rust) single core · XHTTP/h3 native · paste node link(s) one per line, subscription, or local file path · Auto = fastest-node picking</span><button style="margin-left:auto" onclick="toggleLog()">Log</button><button onclick="quit()">Quit Gatling Guns</button></header>
+<header><img src="/favicon.png" width="40" height="40" style="border-radius:9px" alt=""><h1>Gatling Guns</h1><span>6 SOCKS5 ports · per-slot TCP forward · Concord (Rust) single core · XHTTP/h3 native · paste node link(s) one per line, subscription, or local file path · Auto = fastest-node picking</span><button style="margin-left:auto" onclick="toggleLog()">Log</button><button onclick="quit()">Quit Gatling Guns</button></header>
 <main id="cards"></main>
 <section id="logpanel" style="display:none;margin:0 22px 18px;background:#0b0d10;border:1px solid #262b34;border-radius:12px;padding:12px 14px">
 <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px"><b>Log</b><span style="color:#8b93a1;font-size:12px">gatling.log next to the exe · last 200 lines</span>
@@ -67,6 +70,15 @@ function render(){
       <label style="display:flex;gap:5px;align-items:center;cursor:pointer" title="Test all nodes, keep fastest alive, re-test every 5 min"><input type="checkbox" id="auto-${s.index}" ${s.auto?'checked':''} onchange="save(${s.index})">Auto</label>
       <button onclick="testNow(${s.index})" ${s.nodeNames.length>1?'':'disabled'}>Test now</button>
     </div>
+    <div class="fwd">
+      <div class="row" style="margin-top:0">
+        <label style="display:flex;gap:5px;align-items:center;cursor:pointer" title="Listen on a local TCP port and relay to a fixed destination through this slot's node — for apps with no proxy setting"><input type="checkbox" id="fwd-en-${s.index}" ${s.forward&&s.forward.enabled?'checked':''} onchange="save(${s.index})"><span class="lbl">Forward</span></label>
+        <input type="number" id="fwd-port-${s.index}" value="${s.forward&&s.forward.localPort?s.forward.localPort:''}" min="1" max="65535" placeholder="local" title="local listen port, e.g. 18090">
+        <span class="lbl">→</span>
+        <input type="text" id="fwd-dest-${s.index}" value="${esc(s.forward?s.forward.dest||'':'')}" placeholder="host:port via this node" spellcheck="false" title="destination host:port, dialed through this slot's node">
+      </div>
+      ${s.forward&&s.forward.enabled?`<div class="status">${s.forwardError?`<span class="err">forward: ${esc(s.forwardError)}</span>`:(s.forwardOn?`forward <b>on</b> · 127.0.0.1:${s.forward.localPort} → ${esc(s.forward.dest)} via this slot`:'forward off (slot off)')}</div>`:''}
+    </div>
     <div class="status" id="st-${s.index}">${s.error?`<span class="err">${esc(s.error)}</span>`:(s.enabled&&s.nodeNames.length?`on · ${s.auto?'auto ★ ':''}${esc(s.nodeNames[s.nodeIndex]||'')}${s.statuses&&s.statuses[s.nodeIndex]?' · '+esc(s.statuses[s.nodeIndex]):''}${s.lastTest?' · tested '+esc(s.lastTest):''}${s.testing?' · testing…':''}`:'off')}</div>
   </section>`).join('');
 }
@@ -75,7 +87,10 @@ async function save(i){
   const body={index:i,input:document.getElementById('in-'+i).value.trim(),
     port:+document.getElementById('port-'+i).value,
     enabled:document.getElementById('en-'+i).checked,auto:document.getElementById('auto-'+i).checked,
-    nodeIndex:+document.getElementById('node-'+i).value||0};
+    nodeIndex:+document.getElementById('node-'+i).value||0,
+    forward:{enabled:document.getElementById('fwd-en-'+i).checked,
+      localPort:+document.getElementById('fwd-port-'+i).value||0,
+      dest:document.getElementById('fwd-dest-'+i).value.trim()}};
   try{
     const r=await fetch('/api/slot',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     slots=(await r.json()).slots;render();

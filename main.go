@@ -36,16 +36,17 @@ const numSlots = 6
 const defaultBasePort = 9090
 
 type Slot struct {
-	Input     string   `json:"input"`
-	Port      int      `json:"port"`
-	Enabled   bool     `json:"enabled"`
-	NodeIndex int      `json:"nodeIndex"`
-	Nodes     []Node   `json:"nodes,omitempty"`
-	Error     string   `json:"error,omitempty"`
-	Auto      bool     `json:"auto,omitempty"`
-	Latencies []int    `json:"latencies,omitempty"` // ms; -1 dead
-	Statuses  []string `json:"statuses,omitempty"`
-	LastTest  int64    `json:"lastTest,omitempty"` // unix seconds
+	Input     string        `json:"input"`
+	Port      int           `json:"port"`
+	Enabled   bool          `json:"enabled"`
+	NodeIndex int           `json:"nodeIndex"`
+	Nodes     []Node        `json:"nodes,omitempty"`
+	Error     string        `json:"error,omitempty"`
+	Auto      bool          `json:"auto,omitempty"`
+	Latencies []int         `json:"latencies,omitempty"` // ms; -1 dead
+	Statuses  []string      `json:"statuses,omitempty"`
+	LastTest  int64         `json:"lastTest,omitempty"` // unix seconds
+	Forward   ForwardConfig `json:"forward,omitempty"`
 }
 
 type State struct {
@@ -190,7 +191,6 @@ func saveState() {
 	os.WriteFile(statePath(), b, 0600)
 }
 
-
 // dnsConfig builds the Concord DNS section. Proxy *server* hostnames must
 // resolve through plain local DNS (AliDNS/DNSPod, same as the system
 // resolver): v1.4.0 resolved them only via Cloudflare/Google DoH, which
@@ -267,10 +267,10 @@ func buildConfig() (map[string]interface{}, int) {
 		"unified-delay":       true,
 		"tcp-concurrent":      true,
 		"external-controller": "",
-		"dns": dnsConfig(serverHosts),
-		"proxies":   proxies,
-		"listeners": listeners,
-		"rules":     []string{"MATCH,DIRECT"},
+		"dns":                 dnsConfig(serverHosts),
+		"proxies":             proxies,
+		"listeners":           listeners,
+		"rules":               []string{"MATCH,DIRECT"},
 	}
 	return cfg, active
 }
@@ -287,6 +287,7 @@ func applyLocked() {
 	}
 	if active == 0 {
 		appendLog("no active slots; core stopped")
+		syncForwardsLocked()
 		return
 	}
 	if !coreAvailable() {
@@ -296,8 +297,10 @@ func applyLocked() {
 				state.Slots[i].Error = "concord.exe missing next to GatlingGuns.exe"
 			}
 		}
+		syncForwardsLocked()
 		return
 	}
+	syncForwardsLocked()
 	stop := make(chan struct{})
 	coreStop = stop
 	go supervise("concord", corePath(), []string{"run", "-c", configPath(), "-d", coreHome()}, "concord.log", stop, &coreCmd)
@@ -521,19 +524,22 @@ func socksHTTP(socksPort int, e echoEndpoint, timeout time.Duration) (string, er
 // ---- HTTP API ----
 
 type slotView struct {
-	Index     int      `json:"index"`
-	Input     string   `json:"input"`
-	Port      int      `json:"port"`
-	Enabled   bool     `json:"enabled"`
-	NodeIndex int      `json:"nodeIndex"`
-	NodeNames []string `json:"nodeNames"`
-	Core      string   `json:"core"`
-	Error     string   `json:"error,omitempty"`
-	Auto      bool     `json:"auto"`
-	Latencies []int    `json:"latencies"`
-	Statuses  []string `json:"statuses"`
-	LastTest  string   `json:"lastTest,omitempty"`
-	Testing   bool     `json:"testing"`
+	Index        int           `json:"index"`
+	Input        string        `json:"input"`
+	Port         int           `json:"port"`
+	Enabled      bool          `json:"enabled"`
+	NodeIndex    int           `json:"nodeIndex"`
+	NodeNames    []string      `json:"nodeNames"`
+	Core         string        `json:"core"`
+	Error        string        `json:"error,omitempty"`
+	Auto         bool          `json:"auto"`
+	Latencies    []int         `json:"latencies"`
+	Statuses     []string      `json:"statuses"`
+	LastTest     string        `json:"lastTest,omitempty"`
+	Testing      bool          `json:"testing"`
+	Forward      ForwardConfig `json:"forward"`
+	ForwardError string        `json:"forwardError,omitempty"`
+	ForwardOn    bool          `json:"forwardOn"`
 }
 
 func views() []slotView {
@@ -541,7 +547,8 @@ func views() []slotView {
 	for i, s := range state.Slots {
 		v := slotView{Index: i, Input: s.Input, Port: s.Port, Enabled: s.Enabled,
 			NodeIndex: s.NodeIndex, Error: s.Error, NodeNames: []string{},
-			Auto: s.Auto, Latencies: s.Latencies, Statuses: s.Statuses, Testing: slotTesting[i]}
+			Auto: s.Auto, Latencies: s.Latencies, Statuses: s.Statuses, Testing: slotTesting[i],
+			Forward: s.Forward, ForwardError: forwardErrs[i], ForwardOn: forwards[i] != nil}
 		if s.LastTest > 0 {
 			v.LastTest = time.Unix(s.LastTest, 0).Format("15:04:05")
 		}
@@ -567,12 +574,13 @@ func handleState(w http.ResponseWriter, r *http.Request) {
 
 func handleSlot(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Index     int    `json:"index"`
-		Input     string `json:"input"`
-		Port      int    `json:"port"`
-		Enabled   bool   `json:"enabled"`
-		NodeIndex int    `json:"nodeIndex"`
-		Auto      bool   `json:"auto"`
+		Index     int           `json:"index"`
+		Input     string        `json:"input"`
+		Port      int           `json:"port"`
+		Enabled   bool          `json:"enabled"`
+		NodeIndex int           `json:"nodeIndex"`
+		Auto      bool          `json:"auto"`
+		Forward   ForwardConfig `json:"forward"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Index < 0 || req.Index >= numSlots {
 		http.Error(w, "bad request", 400)
@@ -594,6 +602,8 @@ func handleSlot(w http.ResponseWriter, r *http.Request) {
 	}
 	slot.Enabled = req.Enabled
 	slot.Auto = req.Auto
+	slot.Forward = req.Forward
+	slot.Forward.Dest = strings.TrimSpace(slot.Forward.Dest)
 	// Keep last auto pick when input unchanged; manual pick arrives with Auto=false.
 	if !(req.Auto && prevInput == req.Input && slot.NodeIndex < len(nodes)) {
 		slot.NodeIndex = req.NodeIndex
@@ -683,6 +693,7 @@ func handleQuit(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		time.Sleep(250 * time.Millisecond) // let the response flush
 		mu.Lock()
+		stopForwardsLocked()
 		stopCoreLocked()
 		mu.Unlock()
 		log.Printf("quit via UI; core stopped")
@@ -719,7 +730,7 @@ func main() {
 	}
 	log.SetFlags(0)
 	log.SetOutput(logWriter{prefix: "[app] "})
-	appendLog("Gatling Guns v1.4.1 starting, dir=" + dir)
+	appendLog("Gatling Guns v1.5.0 starting, dir=" + dir)
 	loadState()
 	mu.Lock()
 	applyLocked() // last auto pick serves immediately; test in background

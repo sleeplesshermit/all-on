@@ -69,6 +69,14 @@ socks5://127.0.0.1:9095
 4. Flip the slot on, click **Apply**, then **Check exit IP** to verify.
 5. Point your browser/app at `socks5://127.0.0.1:9090` (etc.). For Brave:
    `--proxy-server="socks5://127.0.0.1:9090"` in the shortcut.
+6. **Forward** (v1.5, per slot, optional): tick Forward, set a local port
+   (e.g. `18090`) and a destination `host:port` (e.g. `100.x.x.x:18090`).
+   Gatling Guns listens on `127.0.0.1:<local port>` and relays every TCP
+   connection to the destination *through that slot's node* — for apps
+   with no proxy setting (e.g. a media player doing WebDAV): point the
+   app at `127.0.0.1:<local port>` and it rides the node's transport.
+   The forward runs only while the slot is on; bind/collision errors
+   show on the slot card instead of crashing.
 
 State (slots, inputs, chosen nodes) lives in `gatling.json` next to the exe —
 portable, delete the folder and it's gone. Logs: `gatling.log`.
