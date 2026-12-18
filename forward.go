@@ -41,6 +41,15 @@ func parseDest(dest string) (string, int, error) {
 	return host, port, nil
 }
 
+// isLoopbackHost reports whether host is localhost / 127.0.0.0/8 / ::1.
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 // validateForward checks one slot's forward against its own SOCKS port
 // and the other slots' ports/forwards. others maps taken port -> owner.
 func validateForward(cfg ForwardConfig, slotPort int, others map[int]string) error {
@@ -56,18 +65,69 @@ func validateForward(cfg ForwardConfig, slotPort int, others map[int]string) err
 	if owner, taken := others[cfg.LocalPort]; taken {
 		return fmt.Errorf("forward local port %d collides with %s", cfg.LocalPort, owner)
 	}
-	if _, _, err := parseDest(cfg.Dest); err != nil {
+	host, port, err := parseDest(cfg.Dest)
+	if err != nil {
 		return err
 	}
+	// The core routes loopback destinations direct, not through the
+	// node, so a loopback destination never reaches the exit — and
+	// with dest port == local port it dials this very listener,
+	// looping until sockets run out (observed live: 11k connections).
+	if isLoopbackHost(host) {
+		if port == cfg.LocalPort {
+			return fmt.Errorf("destination loops back into this forward: the core routes localhost direct, not through the node — use the exit's tailnet/LAN/public address instead")
+		}
+		return fmt.Errorf("loopback destination never reaches the exit: the core routes localhost direct, not through the node — use the exit's tailnet/LAN/public address instead")
+	}
 	return nil
+}
+
+// dialTCP is a seam for tests.
+var dialTCP = func(addr string, timeout time.Duration) (net.Conn, error) {
+	d := net.Dialer{Timeout: timeout, Control: reuseControl}
+	return d.Dial("tcp", addr)
+}
+
+func isAddrInUse(err error) bool {
+	s := err.Error()
+	return strings.Contains(s, "Only one usage") || // WSAEADDRINUSE (10048)
+		strings.Contains(s, "address already in use")
+}
+
+// dialLocalSocks connects to the slot's local SOCKS port, retrying on
+// Windows WSAEADDRINUSE: after heavy churn (media-player range
+// requests, browser traffic through the same slot) TIME_WAIT pileup
+// to the same destination port makes connect() fail transiently.
+func dialLocalSocks(socksPort int, timeout time.Duration) (net.Conn, error) {
+	addr := fmt.Sprintf("127.0.0.1:%d", socksPort)
+	backoff := 200 * time.Millisecond
+	var err error
+	for attempt := 0; attempt < 5; attempt++ {
+		var conn net.Conn
+		conn, err = dialTCP(addr, timeout)
+		if err == nil {
+			return conn, nil
+		}
+		if !isAddrInUse(err) {
+			break
+		}
+		if attempt < 4 {
+			time.Sleep(backoff)
+			backoff *= 2
+			if backoff > 2*time.Second {
+				backoff = 2 * time.Second
+			}
+		}
+	}
+	return nil, fmt.Errorf("connect local socks %s (slot on?): %w", addr, err)
 }
 
 // socksDial opens a TCP connection to host:port through the SOCKS5
 // server at 127.0.0.1:socksPort (no auth, as Concord serves it).
 func socksDial(socksPort int, host string, port int, timeout time.Duration) (net.Conn, error) {
-	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", socksPort), timeout)
+	conn, err := dialLocalSocks(socksPort, timeout)
 	if err != nil {
-		return nil, fmt.Errorf("connect local socks 127.0.0.1:%d (slot on?): %w", socksPort, err)
+		return nil, err
 	}
 	conn.SetDeadline(time.Now().Add(timeout))
 	fail := func(err error) (net.Conn, error) { conn.Close(); return nil, err }
@@ -125,10 +185,15 @@ func socksDial(socksPort int, host string, port int, timeout time.Duration) (net
 	return conn, nil
 }
 
+// maxForwardConns caps concurrent relays per forward — insurance
+// against connection loops/churn exhausting local sockets.
+const maxForwardConns = 128
+
 // forwarder is one running forward listener.
 type forwarder struct {
 	key   string // config identity; unchanged key = keep running
 	ln    net.Listener
+	sem   chan struct{}
 	wg    sync.WaitGroup
 	mu    sync.Mutex
 	conns map[net.Conn]bool
@@ -166,7 +231,7 @@ func startForwarder(cfg ForwardConfig, socksPort int) (*forwarder, error) {
 	if err != nil {
 		return nil, fmt.Errorf("forward listen 127.0.0.1:%d: %w", cfg.LocalPort, err)
 	}
-	f := &forwarder{key: forwardKey(cfg, socksPort), ln: ln, conns: map[net.Conn]bool{}}
+	f := &forwarder{key: forwardKey(cfg, socksPort), ln: ln, sem: make(chan struct{}, maxForwardConns), conns: map[net.Conn]bool{}}
 	f.wg.Add(1)
 	go func() {
 		defer f.wg.Done()
@@ -175,10 +240,18 @@ func startForwarder(cfg ForwardConfig, socksPort int) (*forwarder, error) {
 			if err != nil {
 				return // listener closed
 			}
+			select {
+			case f.sem <- struct{}{}:
+			default:
+				appendLog(fmt.Sprintf("forward 127.0.0.1:%d: connection cap %d reached, dropping connection", cfg.LocalPort, maxForwardConns))
+				client.Close()
+				continue
+			}
 			f.track(client)
 			f.wg.Add(1)
 			go func() {
 				defer f.wg.Done()
+				defer func() { <-f.sem }()
 				defer f.untrack(client)
 				relayForward(client, socksPort, host, port)
 			}()

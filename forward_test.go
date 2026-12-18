@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -44,6 +45,15 @@ func TestValidateForward(t *testing.T) {
 		{ForwardConfig{Enabled: true, LocalPort: 9091, Dest: "h:1"}, true},  // other slot SOCKS
 		{ForwardConfig{Enabled: true, LocalPort: 18091, Dest: "h:1"}, true}, // other forward
 		{ForwardConfig{Enabled: true, LocalPort: 18090, Dest: "bad"}, true},
+		// Loopback destinations: core routes localhost direct, never
+		// reaches the exit; same port loops into this very listener.
+		{ForwardConfig{Enabled: true, LocalPort: 18090, Dest: "127.0.0.1:18090"}, true},
+		{ForwardConfig{Enabled: true, LocalPort: 18090, Dest: "127.0.0.1:8080"}, true},
+		{ForwardConfig{Enabled: true, LocalPort: 18090, Dest: "127.1.2.3:8080"}, true},
+		{ForwardConfig{Enabled: true, LocalPort: 18090, Dest: "localhost:18090"}, true},
+		{ForwardConfig{Enabled: true, LocalPort: 18090, Dest: "LOCALHOST:8080"}, true},
+		{ForwardConfig{Enabled: true, LocalPort: 18090, Dest: "[::1]:18090"}, true},
+		{ForwardConfig{Enabled: true, LocalPort: 18090, Dest: "192.168.1.10:8080"}, false},
 	} {
 		err := validateForward(tc.cfg, 9090, taken)
 		if (err != nil) != tc.wantErr {
@@ -124,5 +134,55 @@ func TestForwardBindError(t *testing.T) {
 	_, err = startForwarder(ForwardConfig{Enabled: true, LocalPort: port, Dest: "127.0.0.1:9"}, 1)
 	if err == nil {
 		t.Fatal("expected bind error for taken port")
+	}
+}
+
+func TestDialLocalSocksRetry(t *testing.T) {
+	orig := dialTCP
+	defer func() { dialTCP = orig }()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+
+	// Two WSAEADDRINUSE failures, then success.
+	attempts := 0
+	dialTCP = func(addr string, timeout time.Duration) (net.Conn, error) {
+		attempts++
+		if attempts < 3 {
+			return nil, errors.New("dial tcp 127.0.0.1:9095: connectex: Only one usage of each socket address (protocol/network address/port) is normally permitted.")
+		}
+		return orig(ln.Addr().String(), timeout)
+	}
+	conn, err := dialLocalSocks(9095, time.Second)
+	if err != nil {
+		t.Fatalf("expected success after retries, got %v", err)
+	}
+	conn.Close()
+	if attempts != 3 {
+		t.Fatalf("attempts=%d want 3", attempts)
+	}
+
+	// Non-address-in-use errors are not retried.
+	attempts = 0
+	dialTCP = func(addr string, timeout time.Duration) (net.Conn, error) {
+		attempts++
+		return nil, errors.New("connection refused")
+	}
+	if _, err := dialLocalSocks(9095, time.Second); err == nil {
+		t.Fatal("expected error")
+	}
+	if attempts != 1 {
+		t.Fatalf("attempts=%d want 1 (no retry)", attempts)
 	}
 }

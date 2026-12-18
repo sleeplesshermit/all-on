@@ -76,7 +76,12 @@ socks5://127.0.0.1:9095
    with no proxy setting (e.g. a media player doing WebDAV): point the
    app at `127.0.0.1:<local port>` and it rides the node's transport.
    The forward runs only while the slot is on; bind/collision errors
-   show on the slot card instead of crashing.
+   show on the slot card instead of crashing. The destination must be
+   the exit's tailnet/LAN/public address — **not** `127.0.0.1` /
+   `localhost`: the core routes loopback direct instead of through the
+   node, so it never reaches the exit (and with the same port as the
+   local port it would loop into the forward itself; v1.5.1 rejects
+   loopback destinations outright).
 
 State (slots, inputs, chosen nodes) lives in `gatling.json` next to the exe —
 portable, delete the folder and it's gone. Logs: `gatling.log`.

@@ -730,7 +730,7 @@ func main() {
 	}
 	log.SetFlags(0)
 	log.SetOutput(logWriter{prefix: "[app] "})
-	appendLog("Gatling Guns v1.5.0 starting, dir=" + dir)
+	appendLog("Gatling Guns v1.5.1 starting, dir=" + dir)
 	loadState()
 	mu.Lock()
 	applyLocked() // last auto pick serves immediately; test in background
