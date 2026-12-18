@@ -96,7 +96,7 @@ func TestForwardIntegration(t *testing.T) {
 	probe.Close()
 
 	cfg := ForwardConfig{Enabled: true, LocalPort: localPort, Dest: fmt.Sprintf("127.0.0.1:%d", echoPort)}
-	f, err := startForwarder(cfg, socksPort)
+	f, err := startForwarder(0, cfg, socksPort)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +131,7 @@ func TestForwardBindError(t *testing.T) {
 	}
 	defer ln.Close()
 	port := ln.Addr().(*net.TCPAddr).Port
-	_, err = startForwarder(ForwardConfig{Enabled: true, LocalPort: port, Dest: "127.0.0.1:9"}, 1)
+	_, err = startForwarder(0, ForwardConfig{Enabled: true, LocalPort: port, Dest: "127.0.0.1:9"}, 1)
 	if err == nil {
 		t.Fatal("expected bind error for taken port")
 	}
